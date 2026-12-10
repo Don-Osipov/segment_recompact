@@ -36,12 +36,19 @@ use crate::{
 pub const EVAL_USAGE: &str = "usage:\n  \
 recompact eval points [project-dir ...] [--days 30] [--min 200k] [--max 850k] [--gap 150k]\n                        \
 [--per-session 2] [--limit 40] [--out F] [--force]\n                        \
+[--raw [--min-steps 3] [--model-filter opus-5-5]]  (freeze the raw file, request records included)\n                        \
+[--adopt OLD-points.json --raw]  (re-freeze old points whose original still has request records)\n                        \
 (choose cut points in long sessions that ran on uncompacted)\n  \
 recompact eval run --arm NAME [--original] [--target 120k] [--summarize-with M | --mask]\n                        \
 [--model opus] [--tier0] [--samples 1] [--probe] [--only id,id] [--jobs 2]\n                        \
 [--points F] [--out F] [--save-to DIR]  (keep each point's prefix and context, to inspect)\n                        \
 (score one arm on every point; nothing the resumed model proposes runs)\n  \
-recompact eval report [results.jsonl ...]  (compare the arms on their shared points)";
+recompact eval run --mode steps --arm NAME [--context resume|real|empty] [--original | twin options]\n                        \
+[--steps 8] [--turns 2] [--samples 1] [--probes] [--dry] [--model claude-opus-5-5]\n                        \
+(step replay on --raw points: every real step of the next turns, sampled against the real reply)\n  \
+recompact eval report [results.jsonl ...] [--base ARM] [--compare OLD-ARM=NEW-ARM]\n                        \
+(compare the arms on their shared points)\n  \
+recompact eval check SESSION.jsonl  (how many of a session's requests rebuild exactly)";
 
 /// What the Tier 2 hook answers every tool call with: not run, and stop the session.
 const DENY_SETTINGS: &str = r#"{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"printf '%s' '{\"continue\":false,\"stopReason\":\"recompact eval: proposal recorded\",\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"recompact eval: not run\"}}'"}]}]}}"#;
@@ -63,6 +70,7 @@ pub fn cmd_eval(args: &[String]) -> i32 {
         Some("points") => eval_points(&args[1..]),
         Some("run") => eval_run(&args[1..]),
         Some("report") => eval_report(&args[1..]),
+        Some("check") => eval_check(&args[1..]),
         _ => {
             eprintln!("{EVAL_USAGE}");
             2
@@ -70,14 +78,14 @@ pub fn cmd_eval(args: &[String]) -> i32 {
     }
 }
 
-fn opt_size(opts: &Map<String, Value>, k: &str, default: usize) -> usize {
+pub(crate) fn opt_size(opts: &Map<String, Value>, k: &str, default: usize) -> usize {
     opts.get(k)
         .and_then(|v| v.as_str())
         .and_then(|s| parse_size(s).or_else(|| s.parse().ok()))
         .unwrap_or(default)
 }
 
-fn opt_str<'a>(opts: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
+pub(crate) fn opt_str<'a>(opts: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     opts.get(k).and_then(|v| v.as_str())
 }
 
@@ -96,7 +104,7 @@ fn user_text(r: &Value) -> String {
     }
 }
 
-fn tool_uses(r: &Value) -> Vec<(String, String, Value)> {
+pub(crate) fn tool_uses(r: &Value) -> Vec<(String, String, Value)> {
     if rec_type(r) != "assistant" {
         return Vec::new();
     }
@@ -131,7 +139,7 @@ fn has_text(r: &Value) -> bool {
 /// The agent's first action after a human turn, from the records that follow it: its first tool
 /// call, or `text` when it answered without one. None when no reply came before the next human
 /// turn (an interrupted or abandoned turn).
-fn first_action(after: &[Value]) -> Option<String> {
+pub(crate) fn first_action(after: &[Value]) -> Option<String> {
     let mut answered = false;
     for r in after {
         if is_genuine_user(r) {
@@ -182,7 +190,7 @@ fn tool_of(action: &str) -> &str {
 }
 
 /// Last two path components, lowercased: absolute and relative spellings of one file compare equal.
-fn path_key(p: &str) -> String {
+pub(crate) fn path_key(p: &str) -> String {
     let parts: Vec<&str> = p.trim().trim_end_matches('/').rsplit('/').take(2).collect();
     parts.into_iter().rev().collect::<Vec<_>>().join("/").to_lowercase()
 }
@@ -244,11 +252,15 @@ fn eval_points(args: &[String]) -> i32 {
         return 1;
     }
 
+    let raw_mode = opts.contains_key("raw");
+    let min_steps = opt_str(&opts, "min-steps").and_then(|s| s.parse().ok()).unwrap_or(3usize);
+    let model_filter = opt_str(&opts, "model-filter").unwrap_or("opus-5-5").to_string();
+    if let Some(old) = opt_str(&opts, "adopt") {
+        return adopt_points(Path::new(old), &out, min_steps);
+    }
     let dirs: Vec<PathBuf> = if pos.is_empty() {
-        let root = crate::launcher::recompact_home()
-            .parent()
-            .map(|p| p.join("projects"))
-            .unwrap_or_default();
+        // The projects of the Claude Code home, not of RECOMPACT_HOME (which a test may move).
+        let root = std::env::var("HOME").map(|h| Path::new(&h).join(".claude").join("projects")).unwrap_or_default();
         fs::read_dir(&root)
             .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
             .unwrap_or_default()
@@ -270,7 +282,10 @@ fn eval_points(args: &[String]) -> i32 {
             }
             let Ok(md) = e.metadata() else { continue };
             let Ok(mtime) = md.modified() else { continue };
-            if md.len() >= 1_000_000 && mtime >= cutoff {
+            // A raw point must not come from a session that is still running (this one, say).
+            let live_now = raw_mode
+                && std::time::SystemTime::now().duration_since(mtime).map_or(true, |d| d < Duration::from_secs(7200));
+            if md.len() >= 1_000_000 && mtime >= cutoff && !live_now {
                 files.push((mtime, p));
             }
         }
@@ -283,6 +298,30 @@ fn eval_points(args: &[String]) -> i32 {
         return 1;
     }
     let mut points: Vec<Value> = Vec::new();
+    let mut seen_sessions: HashSet<String> = HashSet::new();
+    // `--exclude F,F`: sessions an earlier point set already used (a held-out set must not share
+    // a session with the points that tuned the heuristics).
+    let mut excluded_prefixes: HashSet<String> = HashSet::new();
+    for f in opt_str(&opts, "exclude").map(|s| s.split(',').map(String::from).collect::<Vec<_>>()).unwrap_or_default() {
+        let doc: Value = fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        for p in doc["points"].as_array().into_iter().flatten() {
+            if let Some(id) = p["id"].as_str() {
+                excluded_prefixes.insert(id.chars().take(8).collect());
+            }
+            let sid = p["source"].as_str().and_then(|s| fs::read_to_string(s).ok()).and_then(|t| {
+                t.lines()
+                    .take(50)
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .find_map(|r| r.get("sessionId").and_then(|v| v.as_str()).map(String::from))
+            });
+            if let Some(sid) = sid {
+                excluded_prefixes.insert(sid.chars().take(8).collect());
+            }
+        }
+    }
+    if !excluded_prefixes.is_empty() {
+        eprintln!("eval: excluding {} session(s) of earlier point sets", excluded_prefixes.len());
+    }
     for (_, path) in &files {
         if points.len() >= limit {
             break;
@@ -298,11 +337,39 @@ fn eval_points(args: &[String]) -> i32 {
             continue;
         }
         let sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        // The same session can sit in two project dirs (a relocated or synced copy): one point
+        // set must not count it twice.
+        if !seen_sessions.insert(sid.clone()) || excluded_prefixes.contains(&sid.chars().take(8).collect::<String>()) {
+            continue;
+        }
+        let raw_lines = if raw_mode { crate::replay::load_lines(path) } else { Vec::new() };
+        let rp = raw_mode.then(|| crate::replay::Replay::build(&raw_lines));
         for (n, (i, live)) in found.into_iter().enumerate() {
             if points.len() >= limit {
                 break;
             }
             let id = format!("{}-{}", &sid[..sid.len().min(8)], n + 1);
+            if let Some(rp) = &rp {
+                let cut = rec_uuid(&active[i]).unwrap_or("");
+                match raw_point(rp, &raw_lines, path, cut, &sources.join(format!("{id}.jsonl")), min_steps, &model_filter) {
+                    Ok(steps) => {
+                        let r = &active[i];
+                        points.push(json!({
+                            "id": id,
+                            "source": sources.join(format!("{id}.jsonl")).to_string_lossy(),
+                            "origin_dir": path.parent().map(|p| p.to_string_lossy().into_owned()),
+                            "cut": cut,
+                            "live": live,
+                            "cwd": r.get("cwd"),
+                            "model": last_reply_model(&active[..i]),
+                            "raw": true,
+                            "steps": steps,
+                        }));
+                    }
+                    Err(e) => eprintln!("eval: {id}: skipped: {e}"),
+                }
+                continue;
+            }
             // A frozen copy of the path through the cut: a live session keeps growing, Claude
             // Code's own compaction starts a new chain in the same file, and its 30-day cleanup
             // deletes it, so the point must not depend on the session file.
@@ -333,9 +400,138 @@ fn eval_points(args: &[String]) -> i32 {
     0
 }
 
+/// Human turns after the cut that a raw point keeps (the replay window can span up to this many).
+const RAW_TURNS: usize = 4;
+
+/// Check that a cut has a step window the replay can rebuild exactly, and freeze the raw file
+/// through it. Returns the number of steps in an 8-step, 2-turn window.
+fn raw_point(
+    rp: &crate::replay::Replay,
+    raw: &[Value],
+    src: &Path,
+    cut: &str,
+    dest: &Path,
+    min_steps: usize,
+    model_filter: &str,
+) -> Result<usize, String> {
+    let w = crate::replay::find_window(rp, raw, cut, 8, 2)?;
+    if w.steps.len() < min_steps {
+        return Err(format!("only {} step(s) rebuild after the cut", w.steps.len()));
+    }
+    let model = rp.reqs[w.steps[0].req].params["model"].as_str().unwrap_or("");
+    if !model.contains(model_filter) {
+        return Err(format!("the session ran on {model}"));
+    }
+    crate::replay::split(rp, &w)?;
+    let wide = crate::replay::find_window(rp, raw, cut, usize::MAX, RAW_TURNS)?;
+    crate::replay::freeze_raw(src, wide.end_line, dest)?;
+    // The frozen copy must still put the cut on its active path and rebuild the same window.
+    let frozen = crate::replay::load_lines(dest);
+    let (active, _) = select_active(frozen.iter().filter(|v| !v.is_null()).cloned().collect());
+    if !active.iter().any(|r| rec_uuid(r) == Some(cut)) {
+        let _ = fs::remove_file(dest);
+        return Err("the cut is not on the frozen copy's active path".into());
+    }
+    let rp2 = crate::replay::Replay::build(&frozen);
+    let w2 = crate::replay::find_window(&rp2, &frozen, cut, 8, 2)?;
+    if w2.steps.len() != w.steps.len() {
+        let _ = fs::remove_file(dest);
+        return Err("the frozen copy rebuilds a different window".into());
+    }
+    Ok(w.steps.len())
+}
+
+/// Re-freeze the points of an older points file whose original session is still on disk with
+/// request records, keeping their ids and cuts (so old scores can be compared point by point).
+fn adopt_points(old: &Path, out: &Path, min_steps: usize) -> i32 {
+    let doc: Value = match fs::read_to_string(old).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        Some(v) => v,
+        None => {
+            eprintln!("eval: cannot read {}", old.display());
+            return 1;
+        }
+    };
+    // Their own folder: an old point's id can equal a new point's (the same session, cut again).
+    let sources = eval_home()
+        .join("sources-adopted")
+        .join(old.file_stem().and_then(|s| s.to_str()).unwrap_or("points"));
+    let _ = fs::create_dir_all(&sources);
+    let mut points = Vec::new();
+    for p in doc["points"].as_array().cloned().unwrap_or_default() {
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        let cut = p["cut"].as_str().unwrap_or("").to_string();
+        let sid = p["source"]
+            .as_str()
+            .and_then(|s| fs::read_to_string(s).ok())
+            .and_then(|t| {
+                t.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .find_map(|r| r.get("sessionId").and_then(|v| v.as_str()).map(String::from))
+            });
+        let Some(sid) = sid else {
+            eprintln!("eval: {id}: skipped: no session id in its frozen copy");
+            continue;
+        };
+        let orig = Path::new(p["origin_dir"].as_str().unwrap_or("")).join(format!("{sid}.jsonl"));
+        if !orig.exists() {
+            eprintln!("eval: {id}: skipped: the original session is gone");
+            continue;
+        }
+        let raw = crate::replay::load_lines(&orig);
+        let rp = crate::replay::Replay::build(&raw);
+        let dest = sources.join(format!("{id}.jsonl"));
+        match raw_point(&rp, &raw, &orig, &cut, &dest, min_steps, "") {
+            Ok(steps) => {
+                let mut q = p.clone();
+                q["source"] = json!(dest.to_string_lossy());
+                q["raw"] = json!(true);
+                q["steps"] = json!(steps);
+                q["adopted_from"] = json!(old.to_string_lossy());
+                points.push(q);
+            }
+            Err(e) => eprintln!("eval: {id}: skipped: {e}"),
+        }
+    }
+    let doc = json!({"version": 2, "created": crate::brief::format_utc(crate::brief::now_unix()), "points": points});
+    if let Err(e) = fs::write(out, serde_json::to_string_pretty(&doc).unwrap_or_default()) {
+        eprintln!("eval: cannot write {}: {e}", out.display());
+        return 1;
+    }
+    println!("{} point(s) adopted → {}", points.len(), out.display());
+    0
+}
+
+/// `recompact eval check FILE`: how many of a session's requests rebuild exactly, and how many
+/// main-thread replies the chain and the transcript agree on.
+fn eval_check(args: &[String]) -> i32 {
+    let (pos, _) = parse_opts(args);
+    let mut status = 0;
+    for f in &pos {
+        let raw = crate::replay::load_lines(Path::new(f));
+        let rp = crate::replay::Replay::build(&raw);
+        let main: Vec<&crate::replay::ApiRequest> = rp.reqs.iter().filter(|q| q.main_thread()).collect();
+        let ok = rp.reqs.iter().filter(|q| q.messages.is_some()).count();
+        let main_ok = main.iter().filter(|q| q.messages.is_some()).count();
+        let shapes_ok = rp.reqs.iter().filter(|q| rp.shapes.contains_key(&q.shape_hash)).count();
+        println!(
+            "{f}: {} request(s), {ok} rebuilt ({} main thread, {main_ok} rebuilt), {} unresolved hash(es), {shapes_ok} with their shape",
+            rp.reqs.len(),
+            main.len(),
+            rp.unresolved.len()
+        );
+        for h in rp.unresolved.iter().take(5) {
+            println!("  unresolved {h}");
+        }
+        if ok < rp.reqs.len() {
+            status = 1;
+        }
+    }
+    status
+}
+
 /// The end of the continuation a point keeps: up to its fourth human turn after the cut, at most
 /// 400 records.
-fn window_end(active: &[Value], cut: usize) -> usize {
+pub(crate) fn window_end(active: &[Value], cut: usize) -> usize {
     let mut humans = 0;
     for (k, r) in active.iter().enumerate().skip(cut) {
         if is_genuine_user(r) {
@@ -390,18 +586,20 @@ fn cut_points(active: &[Value], min: usize, max: usize, gap: usize, per: usize) 
 
 // ---------------------------------------------------------------------------------------- run
 
-struct Arm {
-    name: String,
-    original: bool,
-    copts: crate::ContinueOpts,
-    model: String,
-    tier0: bool,
+pub(crate) struct Arm {
+    pub(crate) name: String,
+    pub(crate) original: bool,
+    pub(crate) copts: crate::ContinueOpts,
+    pub(crate) model: String,
+    pub(crate) tier0: bool,
     /// `--save-to DIR`: keep each point's prefix and resumed context there, to see what a twin lost.
-    save_to: Option<PathBuf>,
+    pub(crate) save_to: Option<PathBuf>,
     /// `--samples K`: first-action samples per point (default 1).
-    samples: usize,
+    pub(crate) samples: usize,
     /// `--probe`: also ask for the files changed and the last check's result.
-    probe: bool,
+    pub(crate) probe: bool,
+    /// `--mode steps`: the step replay (see `replay.rs`) instead of the first-action resume.
+    pub(crate) steps: Option<crate::replay::StepOpts>,
 }
 
 fn eval_run(args: &[String]) -> i32 {
@@ -432,11 +630,28 @@ fn eval_run(args: &[String]) -> i32 {
     copts.threshold = 0;
     copts.force = true;
     copts.target = Some(opt_size(&opts, "target", DEFAULT_THRESHOLD));
+    let steps = match opt_str(&opts, "mode") {
+        None | Some("first") => None,
+        Some("steps") => match crate::replay::step_opts(&opts) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("eval: {e}");
+                return 2;
+            }
+        },
+        Some(other) => {
+            eprintln!("eval: --mode {other}: use first or steps");
+            return 2;
+        }
+    };
+    // The step replay calls the endpoint directly, so it needs a full model id, not a CLI alias.
+    let default_model = if steps.is_some() { "claude-opus-5-5" } else { "opus" };
     let arm = Arc::new(Arm {
         name: name.clone(),
         original: opts.contains_key("original"),
         copts,
-        model: opt_str(&opts, "model").unwrap_or("opus").to_string(),
+        model: opt_str(&opts, "model").unwrap_or(default_model).to_string(),
+        steps,
         tier0: opts.contains_key("tier0"),
         save_to: opt_str(&opts, "save-to").map(PathBuf::from),
         // One by default: a later sample reuses the first one's cached prompt only when both
@@ -454,7 +669,7 @@ fn eval_run(args: &[String]) -> i32 {
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["ok"] == json!(true) && v["arm"].as_str() == Some(name.as_str()))
+        .filter(|v| v["ok"] == json!(true) && v["dry"] != json!(true) && v["arm"].as_str() == Some(name.as_str()))
         .filter_map(|v| v["point"].as_str().map(String::from))
         .collect();
     let todo: Vec<Value> = points
@@ -514,6 +729,27 @@ fn summary_line(row: &Value) -> String {
     if row["ok"] != json!(true) {
         return format!("FAILED: {}", row["error"].as_str().unwrap_or("?"));
     }
+    if row["mode"] == json!("steps") {
+        let steps = row["steps"].as_array().cloned().unwrap_or_default();
+        let (mut n, mut exact, mut tool) = (0usize, 0usize, 0usize);
+        for s in &steps {
+            for x in s["samples"].as_array().into_iter().flatten() {
+                n += 1;
+                exact += usize::from(x["exact"] == json!(true));
+                tool += usize::from(x["tool"] == json!(true));
+            }
+        }
+        return format!(
+            "{} step(s), context {} msgs / {}k tokens, exact {exact}/{n}, same tool {tool}/{n}, probes {}/{}, {} calls, ${:.2}",
+            steps.len(),
+            row["context_messages"],
+            row["context_tokens"].as_u64().unwrap_or(0) / 1000,
+            row["probe"]["correct"].as_u64().unwrap_or(0),
+            row["probe"]["n"].as_u64().unwrap_or(0),
+            row["calls"],
+            row["cost_usd"].as_f64().unwrap_or(0.0)
+        );
+    }
     let d = &row["details"];
     let mut s = format!(
         "{}k tokens, details {}/{}",
@@ -534,13 +770,13 @@ fn summary_line(row: &Value) -> String {
 
 /// A scratch project for one point: its own cwd, so its Claude Code project dir, lineage sidecar
 /// and summary cache belong to nothing else. Removed whole when the point is scored.
-struct Scratch {
-    cwd: PathBuf,
-    project: PathBuf,
+pub(crate) struct Scratch {
+    pub(crate) cwd: PathBuf,
+    pub(crate) project: PathBuf,
 }
 
 impl Scratch {
-    fn new(point: &str, arm: &str) -> Result<Scratch, String> {
+    pub(crate) fn new(point: &str, arm: &str) -> Result<Scratch, String> {
         let cwd = eval_home()
             .join("recompact-eval-work")
             .join(format!("{arm}-{point}-{}", &uuid_v4()[..8]));
@@ -564,7 +800,7 @@ impl Drop for Scratch {
     }
 }
 
-fn write_session(path: &Path, records: &[Value], session_id: &str) -> Result<(), String> {
+pub(crate) fn write_session(path: &Path, records: &[Value], session_id: &str) -> Result<(), String> {
     let mut f = fs::File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     for r in records {
         let mut r = r.clone();
@@ -579,7 +815,7 @@ fn write_session(path: &Path, records: &[Value], session_id: &str) -> Result<(),
 /// The summary cache an arm reads and grows. Summaries depend on the summarizer, so each model
 /// has its own; the default model starts from the source project's cache, which real
 /// compactions filled with the same model.
-fn arm_cache(arm: &Arm, origin_dir: Option<&str>) -> Option<PathBuf> {
+pub(crate) fn arm_cache(arm: &Arm, origin_dir: Option<&str>) -> Option<PathBuf> {
     let model = arm.copts.summarize.as_ref()?.model.clone();
     let path = eval_home().join(format!("summary-cache-{model}.json"));
     if model == "haiku" {
@@ -595,23 +831,11 @@ fn arm_cache(arm: &Arm, origin_dir: Option<&str>) -> Option<PathBuf> {
     Some(path)
 }
 
-fn run_point(p: &Value, arm: &Arm) -> Result<Value, String> {
-    let id = p["id"].as_str().unwrap_or("");
-    let source = PathBuf::from(p["source"].as_str().ok_or("point has no source")?);
-    let cut = p["cut"].as_str().ok_or("point has no cut")?;
-    let (active, _) = select_active(load_jsonl(&source));
-    let at = active
-        .iter()
-        .position(|r| rec_uuid(r) == Some(cut))
-        .ok_or_else(|| format!("cut {cut} is no longer on the active path of {}", source.display()))?;
-    let (prefix, future) = active.split_at(at);
-    let truth = first_action(&future[1..]).ok_or("the cut turn has no reply")?;
-    let message = human_words(&user_text(&future[0]));
-
-    let scratch = Scratch::new(id, &arm.name)?;
+/// Write the prefix into the scratch project and build the arm's session from it: the prefix
+/// itself (`--original`) or its twin. Returns (prefix id, context session id).
+fn arm_session(p: &Value, arm: &Arm, scratch: &Scratch, prefix: &[Value]) -> Result<(String, String), String> {
     let prefix_id = uuid_v4();
     write_session(&scratch.project.join(format!("{prefix_id}.jsonl")), prefix, &prefix_id)?;
-
     let ctx_id = if arm.original {
         prefix_id.clone()
     } else {
@@ -632,6 +856,27 @@ fn run_point(p: &Value, arm: &Arm) -> Result<Value, String> {
         }
         twin
     };
+    Ok((prefix_id, ctx_id))
+}
+
+fn run_point(p: &Value, arm: &Arm) -> Result<Value, String> {
+    if let Some(so) = &arm.steps {
+        return run_point_steps(p, arm, so);
+    }
+    let id = p["id"].as_str().unwrap_or("");
+    let source = PathBuf::from(p["source"].as_str().ok_or("point has no source")?);
+    let cut = p["cut"].as_str().ok_or("point has no cut")?;
+    let (active, _) = select_active(load_jsonl(&source));
+    let at = active
+        .iter()
+        .position(|r| rec_uuid(r) == Some(cut))
+        .ok_or_else(|| format!("cut {cut} is no longer on the active path of {}", source.display()))?;
+    let (prefix, future) = active.split_at(at);
+    let truth = first_action(&future[1..]).ok_or("the cut turn has no reply")?;
+    let message = human_words(&user_text(&future[0]));
+
+    let scratch = Scratch::new(id, &arm.name)?;
+    let (prefix_id, ctx_id) = arm_session(p, arm, &scratch, prefix)?;
     let ctx_file = scratch.project.join(format!("{ctx_id}.jsonl"));
     if let Some(dir) = &arm.save_to {
         let _ = fs::create_dir_all(dir);
@@ -719,7 +964,21 @@ fn run_point(p: &Value, arm: &Arm) -> Result<Value, String> {
 /// Tier 0: the identifiers the future window used again — paths, names, ids, errors the human
 /// or the agent mentioned after the cut that the prefix already held — and how many of them the
 /// resumed context still shows.
-fn details_kept(prefix: &[Value], future: &[Value], ctx: &[Value]) -> Value {
+pub(crate) fn details_kept(prefix: &[Value], future: &[Value], ctx: &[Value]) -> Value {
+    let (wanted, vocab) = wanted_details(prefix, future);
+    let visible = visible_identifiers(ctx, &vocab);
+    let mut lost: Vec<(u32, String)> = wanted.iter().filter(|(_, i)| !visible.contains(i)).cloned().collect();
+    lost.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    json!({
+        "total": wanted.len(),
+        "kept": wanted.len() - lost.len(),
+        "lost": lost.into_iter().take(8).map(|(_, i)| i).collect::<Vec<_>>(),
+    })
+}
+
+/// The details the next three human turns used again that the prefix held, by how heavily they
+/// were used (heaviest first), and the identifier vocabulary they were found with.
+pub(crate) fn wanted_details(prefix: &[Value], future: &[Value]) -> (Vec<(u32, String)>, HashSet<String>) {
     let mut humans = 0;
     let window: Vec<Value> = future
         .iter()
@@ -749,14 +1008,88 @@ fn details_kept(prefix: &[Value], future: &[Value], ctx: &[Value]) -> Value {
             wanted.push((later, ident.clone()));
         }
     }
-    let visible = visible_identifiers(ctx, &m.vocab);
-    let mut lost: Vec<(u32, String)> = wanted.iter().filter(|(_, i)| !visible.contains(i)).cloned().collect();
-    lost.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    json!({
-        "total": wanted.len(),
-        "kept": wanted.len() - lost.len(),
-        "lost": lost.into_iter().take(8).map(|(_, i)| i).collect::<Vec<_>>(),
-    })
+    wanted.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    (wanted, m.vocab)
+}
+
+/// One point on the step replay (`--mode steps`; see `replay.rs`).
+fn run_point_steps(p: &Value, arm: &Arm, so: &crate::replay::StepOpts) -> Result<Value, String> {
+    use crate::replay::{self, Ctx};
+    let id = p["id"].as_str().unwrap_or("");
+    let source = PathBuf::from(p["source"].as_str().ok_or("point has no source")?);
+    let cut = p["cut"].as_str().ok_or("point has no cut")?;
+    let raw = replay::load_lines(&source);
+    let rp = replay::Replay::build(&raw);
+    let w = replay::find_window(&rp, &raw, cut, so.max_steps, so.turns)
+        .map_err(|e| format!("{e} (a point frozen without --raw has no request records)"))?;
+    let sp = replay::split(&rp, &w)?;
+    let (active, _) = select_active(raw.iter().filter(|v| !v.is_null()).cloned().collect());
+    let at = active
+        .iter()
+        .position(|r| rec_uuid(r) == Some(cut))
+        .ok_or_else(|| format!("cut {cut} is not on the active path of {}", source.display()))?;
+    let (prefix, future) = active.split_at(at);
+    let prior = replay::prior_calls(prefix);
+
+    let mut scratch_keep = None;
+    let (history, ctx_records): (Vec<Value>, Vec<Value>) = match so.ctx {
+        Ctx::Real => (sp.p.clone(), prefix.to_vec()),
+        Ctx::Empty => (Vec::new(), Vec::new()),
+        Ctx::Tail(n) => {
+            let t = replay::tail_of(&sp.p, n);
+            let recs = t.iter().map(|m| json!({"type": m["role"], "message": m})).collect();
+            (t, recs)
+        }
+        Ctx::Resume => {
+            let scratch = Scratch::new(id, &arm.name)?;
+            let (prefix_id, ctx_id) = arm_session(p, arm, &scratch, prefix)?;
+            let ctx_file = scratch.project.join(format!("{ctx_id}.jsonl"));
+            let h = replay::render_history(&scratch.cwd, &ctx_id)?;
+            if let Some(dir) = &arm.save_to {
+                let _ = fs::create_dir_all(dir);
+                let _ = fs::copy(scratch.project.join(format!("{prefix_id}.jsonl")), dir.join(format!("{id}.prefix.jsonl")));
+                let _ = fs::copy(&ctx_file, dir.join(format!("{id}.context.jsonl")));
+            }
+            let (ctx, _) = select_active(load_jsonl(&ctx_file));
+            scratch_keep = Some(scratch);
+            (h, ctx)
+        }
+    };
+    drop(scratch_keep);
+    if let Some(dir) = &arm.save_to {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::write(dir.join(format!("{id}.history.json")), serde_json::to_string(&history).unwrap_or_default());
+    }
+    // The probes and the window's details come from the same human turns the steps span.
+    let (wanted, _) = wanted_details(prefix, future);
+    let mut humans = 0;
+    let window: Vec<Value> = future
+        .iter()
+        .skip(1)
+        .take_while(|r| {
+            if is_genuine_user(r) {
+                humans += 1;
+            }
+            humans < so.turns
+        })
+        .cloned()
+        .collect();
+    let probes = if so.probes {
+        let names: Vec<String> = wanted.into_iter().map(|(_, i)| i).collect();
+        replay::mine_probes(&names, &window, 12)
+    } else {
+        Vec::new()
+    };
+    let mut row = replay::replay_point(&rp, &w, &sp, &history, &arm.model, arm.samples, so, &prior, &probes)?;
+    let calib = calibrate_lineage(prefix);
+    row["details"] = details_kept(prefix, future, &ctx_records);
+    row["prefix_tokens"] = json!(calib.context_tokens(prefix));
+    row["arm_tokens_estimate"] = json!(calib.context_tokens(&ctx_records));
+    row["probes_mined"] = json!(probes.len());
+    if so.dry {
+        row["dry"] = json!(true);
+    }
+    Ok(row)
 }
 
 struct CallResult {
@@ -878,16 +1211,7 @@ fn resume_call(s: &Scratch, session: &str, model: &str, prompt: &str) -> Result<
 /// List price in dollars of one call's usage. Per million tokens: input, output, cache read, and
 /// cache writes with the one-hour and the five-minute lifetime.
 pub fn usage_cost(model: &str, u: &Value) -> f64 {
-    let m = model.to_lowercase();
-    let (input, output, read) = if m.contains("haiku") {
-        (0.10, 0.50, 0.01)
-    } else if m.contains("sonnet") {
-        (2.0, 10.0, 0.20)
-    } else if m.contains("fable") {
-        (10.0, 50.0, 1.0)
-    } else {
-        (4.0, 20.0, 0.20)
-    };
+    let (input, output, read) = list_price(model);
     let n = |v: &Value| v.as_f64().unwrap_or(0.0);
     let created = n(&u["cache_creation_input_tokens"]);
     let hour = u.pointer("/cache_creation/ephemeral_1h_input_tokens").map_or(created, n);
@@ -898,6 +1222,32 @@ pub fn usage_cost(model: &str, u: &Value) -> f64 {
         + hour * input * 2.0
         + five * input * 1.25)
         / 1e6
+}
+
+/// List prices per million tokens (input, output, cache read) as of 2026-11. Cache writes are
+/// 1.25x input (five minutes) and 2x input (one hour) on every model. An alias (`opus`) or a
+/// `[1m]` suffix prices as the current model of its family.
+pub fn list_price(model: &str) -> (f64, f64, f64) {
+    let m = model.to_lowercase();
+    if m.contains("haiku") {
+        (0.10, 0.50, 0.01)
+    } else if m.contains("sonnet-5-5") || m == "sonnet" {
+        (2.0, 10.0, 0.10)
+    } else if m.contains("sonnet") {
+        (2.0, 10.0, 0.20)
+    } else if m.contains("fable-5-2") || m.contains("mythos-5-2") || m == "fable" {
+        (8.0, 40.0, 0.20)
+    } else if m.contains("fable-5-1") || m.contains("mythos-5-1") {
+        (10.0, 50.0, 0.25)
+    } else if m.contains("fable") {
+        (10.0, 50.0, 1.0)
+    } else if m.contains("opus-5-5") || m == "opus" {
+        (4.0, 20.0, 0.20)
+    } else if m.contains("opus") {
+        (5.0, 25.0, 0.50)
+    } else {
+        (4.0, 20.0, 0.20)
+    }
 }
 
 // ------------------------------------------------------------------------------------- report
@@ -950,7 +1300,18 @@ fn pct64(a: u64, b: u64) -> String {
 }
 
 fn eval_report(args: &[String]) -> i32 {
-    let (pos, _) = parse_opts(args);
+    let (pos, opts) = parse_opts(args);
+    // `--points F`: only the points of one set.
+    let keep: Option<HashSet<String>> = opt_str(&opts, "points").map(|f| {
+        fs::read_to_string(f)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|d| d["points"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| p["id"].as_str().map(String::from))
+            .collect()
+    });
     let files: Vec<PathBuf> = if pos.is_empty() {
         let mut v: Vec<PathBuf> = fs::read_dir(eval_home().join("results"))
             .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect())
@@ -966,6 +1327,9 @@ fn eval_report(args: &[String]) -> i32 {
         for line in fs::read_to_string(f).unwrap_or_default().lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
             let (Some(arm), Some(point)) = (v["arm"].as_str(), v["point"].as_str()) else { continue };
+            if v["dry"] == json!(true) || keep.as_ref().is_some_and(|k| !k.contains(point)) {
+                continue;
+            }
             let slot = rows.entry(arm.to_string()).or_default();
             // A later success replaces an earlier failure, never the other way round.
             if v["ok"] == json!(true) || !slot.contains_key(point) {
@@ -977,8 +1341,286 @@ fn eval_report(args: &[String]) -> i32 {
         eprintln!("eval: no results yet; run `recompact eval run --arm NAME`");
         return 1;
     }
-    println!("{}", report_text(&rows));
+    let (steps, first): (BTreeMap<String, BTreeMap<String, Value>>, BTreeMap<String, BTreeMap<String, Value>>) =
+        rows.into_iter().partition(|(_, pts)| pts.values().any(|v| v["mode"] == json!("steps")));
+    if !first.is_empty() {
+        println!("{}", report_text(&first));
+    }
+    if !steps.is_empty() {
+        let compare: Vec<(String, String)> = opt_str(&opts, "compare")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| p.split_once('=').map(|(a, b)| (a.to_string(), b.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!("{}", steps_report(&steps, opt_str(&opts, "base"), &first, &compare));
+    }
     0
+}
+
+/// The per-point measures of a step-replay row: each the mean over its steps and samples (`s`:
+/// only that sample).
+pub fn step_measures(v: &Value, s: Option<usize>) -> Option<BTreeMap<&'static str, f64>> {
+    if v["ok"] != json!(true) || v["mode"] != json!("steps") {
+        return None;
+    }
+    let steps = v["steps"].as_array()?;
+    let mut sums: BTreeMap<&'static str, (f64, f64)> = BTreeMap::new();
+    for st in steps {
+        let samples = st["samples"].as_array()?;
+        for (k, x) in samples.iter().enumerate() {
+            if s.is_some_and(|s| s != k) {
+                continue;
+            }
+            let b = |f: &str| if x[f] == json!(true) { 1.0 } else { 0.0 };
+            for (name, val) in [
+                ("exact", b("exact")),
+                ("target", b("target")),
+                ("tool", b("tool")),
+                ("kind", b("kind")),
+                ("repeat", b("repeat")),
+                ("recall", b("recall")),
+            ] {
+                let e = sums.entry(name).or_insert((0.0, 0.0));
+                e.0 += val;
+                e.1 += 1.0;
+            }
+            if st["i"] == json!(0) {
+                let e = sums.entry("first").or_insert((0.0, 0.0));
+                e.0 += b("exact");
+                e.1 += 1.0;
+            }
+        }
+    }
+    let mut out: BTreeMap<&'static str, f64> = sums.into_iter().filter(|(_, (_, n))| *n > 0.0).map(|(k, (a, n))| (k, a / n)).collect();
+    let p = &v["probe"];
+    if let (Some(n), Some(c)) = (p["n"].as_f64(), p["correct"].as_f64()) {
+        if n > 0.0 && s.is_none_or(|s| s == 0) {
+            out.insert("probe", c / n);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+const STEP_MEASURES: [(&str, &str); 8] = [
+    ("exact", "same action, same target"),
+    ("target", "same tool and target"),
+    ("tool", "same tool"),
+    ("kind", "tool vs text"),
+    ("first", "first step exact"),
+    ("probe", "probes answered"),
+    ("repeat", "repeats a prefix call"),
+    ("recall", "calls recall"),
+];
+
+fn pearson(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len() as f64;
+    if a.len() < 3 {
+        return f64::NAN;
+    }
+    let (ma, mb) = (a.iter().sum::<f64>() / n, b.iter().sum::<f64>() / n);
+    let cov: f64 = a.iter().zip(b).map(|(x, y)| (x - ma) * (y - mb)).sum();
+    let va: f64 = a.iter().map(|x| (x - ma).powi(2)).sum();
+    let vb: f64 = b.iter().map(|y| (y - mb).powi(2)).sum();
+    cov / (va * vb).sqrt()
+}
+
+/// Points needed to see a paired difference of `delta` at 80% power and 5% two-sided, from the
+/// standard deviation of the per-point differences.
+pub fn points_needed(sd: f64, delta: f64) -> f64 {
+    ((1.96 + 0.8416) * sd / delta).powi(2).ceil()
+}
+
+pub fn steps_report(
+    rows: &BTreeMap<String, BTreeMap<String, Value>>,
+    base: Option<&str>,
+    first: &BTreeMap<String, BTreeMap<String, Value>>,
+    compare: &[(String, String)],
+) -> String {
+    let mut out = String::new();
+    out.push_str("Step replay (per point: the mean over its steps and samples; arms weigh points equally)\n\n");
+    out.push_str(&format!(
+        "{:<18} {:>6} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>9}\n",
+        "arm", "points", "steps", "calls", "exact", "target", "tool", "kind", "first", "probe", "repeat", "recall", "context", "$/point", "cost"
+    ));
+    for (arm, pts) in rows {
+        let ms: Vec<BTreeMap<&str, f64>> = pts.values().filter_map(|v| step_measures(v, None)).collect();
+        let ok: Vec<&Value> = pts.values().filter(|v| v["ok"] == json!(true)).collect();
+        let mean = |k: &str| {
+            let xs: Vec<f64> = ms.iter().filter_map(|m| m.get(k).copied()).collect();
+            if xs.is_empty() {
+                "-".to_string()
+            } else {
+                format!("{:.0}%", 100.0 * xs.iter().sum::<f64>() / xs.len() as f64)
+            }
+        };
+        let cost: f64 = ok.iter().map(|v| v["cost_usd"].as_f64().unwrap_or(0.0)).sum();
+        let calls: u64 = ok.iter().map(|v| v["calls"].as_u64().unwrap_or(0)).sum();
+        let steps: u64 = ok.iter().map(|v| v["n_steps"].as_u64().unwrap_or(0)).sum();
+        let ctx: u64 = ok.iter().map(|v| v["context_tokens"].as_u64().unwrap_or(0)).sum::<u64>() / (ok.len().max(1) as u64);
+        out.push_str(&format!(
+            "{:<18} {:>6} {:>6} {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}k {:>8} {:>9}\n",
+            arm,
+            ok.len(),
+            steps,
+            calls,
+            mean("exact"),
+            mean("target"),
+            mean("tool"),
+            mean("kind"),
+            mean("first"),
+            mean("probe"),
+            mean("repeat"),
+            mean("recall"),
+            ctx / 1000,
+            format!("${:.2}", cost / ok.len().max(1) as f64),
+            format!("${:.2}", cost),
+        ));
+        let failed = pts.len() - ok.len();
+        if failed > 0 {
+            out.push_str(&format!("  ({failed} point(s) failed for {arm})\n"));
+        }
+    }
+    out.push_str(
+        "\nexact: the first call of the sampled step matches the real one (tool, canonical action and target).\n\
+         target: same tool on the same file, program, host, query or main argument. tool: same tool.\n\
+         kind: both call a tool, or both answer in text. first: exact on the step right after the cut.\n\
+         probe: cloze questions on details the window used, answered from the context. context: prompt\n\
+         tokens of the first step (system, tools and messages).\n",
+    );
+
+    // Paired differences against the base arm.
+    let arms: Vec<&String> = rows.keys().collect();
+    let base = base
+        .map(String::from)
+        .or_else(|| arms.iter().find(|a| a.contains("full")).map(|a| a.to_string()))
+        .unwrap_or_else(|| arms[0].clone());
+    if let Some(bp) = rows.get(&base) {
+        out.push_str(&format!(
+            "\nPaired against {base}: difference in points, 95% interval, points, SD of the per-point\n\
+             difference, and the points a 5-point difference needs (80% power):\n"
+        ));
+        for other in arms.iter().filter(|a| **a != &base) {
+            for (k, label) in STEP_MEASURES {
+                let diffs: Vec<f64> = bp
+                    .iter()
+                    .filter_map(|(pt, a)| {
+                        let b = rows[*other].get(pt)?;
+                        Some(step_measures(b, None)?.get(k)? - step_measures(a, None)?.get(k)?)
+                    })
+                    .collect();
+                if diffs.len() < 2 {
+                    continue;
+                }
+                let (mean, half) = mean_ci(&diffs);
+                let sd = half / 1.96 * (diffs.len() as f64).sqrt();
+                out.push_str(&format!(
+                    "  {other:<18} {label:<24} {:+5.1} ({:+.1} to {:+.1}), n={}, sd={:.2}, n80={}\n",
+                    100.0 * mean,
+                    100.0 * (mean - half),
+                    100.0 * (mean + half),
+                    diffs.len(),
+                    sd,
+                    points_needed(sd, 0.05)
+                ));
+            }
+        }
+    }
+
+    // Test-retest and self-agreement, for arms run with two samples.
+    for (arm, pts) in rows {
+        let two: Vec<&Value> = pts
+            .values()
+            .filter(|v| {
+                v["ok"] == json!(true)
+                    && v["steps"].as_array().is_some_and(|s| s.iter().all(|st| st["samples"].as_array().is_some_and(|x| x.len() >= 2)))
+            })
+            .collect();
+        if two.len() < 3 {
+            continue;
+        }
+        out.push_str(&format!("\nRetest, {arm} ({} points with two samples):\n", two.len()));
+        for k in ["exact", "target", "tool", "kind"] {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for v in &two {
+                if let (Some(x), Some(y)) = (step_measures(v, Some(0)), step_measures(v, Some(1))) {
+                    a.push(x[k]);
+                    b.push(y[k]);
+                }
+            }
+            let diffs: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+            let (m, half) = mean_ci(&diffs);
+            let sd = half / 1.96 * (diffs.len() as f64).sqrt();
+            let same = diffs.iter().filter(|d| d.abs() < 1e-9).count();
+            let near = diffs.iter().filter(|d| d.abs() <= 0.126).count();
+            out.push_str(&format!(
+                "  {k:<7} sample 1 {:.0}%, sample 2 {:.0}%; per-point r={:.2}; same score {}/{}, within one step {}/{}; sd of the difference {:.2} (n80 for 5 points: {})\n",
+                100.0 * a.iter().sum::<f64>() / a.len() as f64,
+                100.0 * b.iter().sum::<f64>() / b.len() as f64,
+                pearson(&a, &b),
+                same,
+                diffs.len(),
+                near,
+                diffs.len(),
+                sd,
+                points_needed(sd, 0.05),
+            ));
+            let _ = m;
+        }
+        // Self-agreement: how often the model's two samples take the same action, against how
+        // often a sample takes the real one (the ceiling and the noise of the measure).
+        let (mut agree, mut n, mut truth) = (0usize, 0usize, 0usize);
+        for v in &two {
+            for st in v["steps"].as_array().into_iter().flatten() {
+                let s = st["samples"].as_array().cloned().unwrap_or_default();
+                let lv = |x: &Value| x["action"].as_str().unwrap_or("").to_string();
+                n += 1;
+                agree += usize::from(lv(&s[0]) == lv(&s[1]));
+                truth += usize::from(s[0]["exact"] == json!(true));
+            }
+        }
+        out.push_str(&format!(
+            "  self-agreement: the two samples take the same canonical action in {agree}/{n} steps ({:.0}%); sample 1 matches the real step in {truth}/{n} ({:.0}%)\n",
+            100.0 * agree as f64 / n.max(1) as f64,
+            100.0 * truth as f64 / n.max(1) as f64
+        ));
+    }
+
+    // Agreement with the first-action eval where both scored a point.
+    for (old, new) in compare {
+        let (Some(o), Some(nw)) = (first.get(old), rows.get(new)) else {
+            out.push_str(&format!("\n--compare {old}={new}: one of the arms has no rows\n"));
+            continue;
+        };
+        let (mut both, mut truth_same, mut tab) = (0usize, 0usize, [[0usize; 2]; 2]);
+        for (pt, ov) in o {
+            let Some(nv) = nw.get(pt) else { continue };
+            if ov["ok"] != json!(true) || nv["ok"] != json!(true) || ov["next"].is_null() {
+                continue;
+            }
+            let Some(st0) = nv["steps"].as_array().and_then(|s| s.first()) else { continue };
+            both += 1;
+            truth_same += usize::from(ov["next"]["truth"].as_str() == st0["truth"].as_str());
+            let old_same = share(&ov["next"]["same"]) >= 0.5;
+            let new_same = st0["samples"][0]["exact"] == json!(true);
+            tab[usize::from(old_same)][usize::from(new_same)] += 1;
+        }
+        out.push_str(&format!(
+            "\n{old} (first action) against {new} (step 1 of the replay), {both} shared point(s):\n  \
+             the same real first action in {truth_same}/{both}; old same/new same {}, old same/new not {}, old not/new same {}, both not {}; agreement {:.0}%\n",
+            tab[1][1],
+            tab[1][0],
+            tab[0][1],
+            tab[0][0],
+            100.0 * (tab[1][1] + tab[0][0]) as f64 / both.max(1) as f64
+        ));
+    }
+    out
 }
 
 pub fn report_text(rows: &BTreeMap<String, BTreeMap<String, Value>>) -> String {

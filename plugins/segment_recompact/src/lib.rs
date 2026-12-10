@@ -21,6 +21,7 @@ mod brief;
 mod eval;
 mod gateway;
 mod launcher;
+mod replay;
 mod statusline;
 mod term;
 pub use accounting::*;
@@ -1060,6 +1061,9 @@ pub fn parse_opts(args: &[String]) -> (Vec<String>, Map<String, Value>) {
         "original",
         "tier0",
         "probe",
+        "probes",
+        "dry",
+        "raw",
     ];
     let mut positional = Vec::new();
     let mut opts = Map::new();

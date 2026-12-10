@@ -154,13 +154,13 @@ fn log(line: &str) {
 
 // ------------------------------------------------------------------------------------ http
 
-struct Conn {
-    s: TcpStream,
+pub(crate) struct Conn {
+    pub(crate) s: TcpStream,
     buf: Vec<u8>,
 }
 
 impl Conn {
-    fn new(s: TcpStream) -> Self {
+    pub(crate) fn new(s: TcpStream) -> Self {
         Conn { s, buf: Vec::new() }
     }
 
@@ -172,7 +172,7 @@ impl Conn {
     }
 
     /// The header block, through its blank line; `None` when the peer closed first.
-    fn read_head(&mut self) -> io::Result<Option<Vec<u8>>> {
+    pub(crate) fn read_head(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             if let Some(p) = find(&self.buf, b"\r\n\r\n") {
                 return Ok(Some(self.buf.drain(..p + 4).collect()));
@@ -223,7 +223,7 @@ impl Conn {
     }
 
     /// A message body as the headers frame it, passed to `sink` piece by piece.
-    fn read_body(&mut self, head: &Head, mut sink: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn read_body(&mut self, head: &Head, mut sink: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
         if head
             .get("transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
@@ -262,18 +262,18 @@ impl Conn {
     }
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
 #[derive(Clone)]
-struct Head {
-    line: String,
+pub(crate) struct Head {
+    pub(crate) line: String,
     headers: Vec<(String, String)>,
 }
 
 impl Head {
-    fn parse(raw: &[u8]) -> Option<Head> {
+    pub(crate) fn parse(raw: &[u8]) -> Option<Head> {
         let text = String::from_utf8_lossy(raw);
         let mut lines = text.split("\r\n");
         let line = lines.next()?.to_string();
@@ -285,7 +285,7 @@ impl Head {
         Some(Head { line, headers })
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -293,14 +293,14 @@ impl Head {
     }
 }
 
-fn write_chunk(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_chunk(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     write!(w, "{:x}\r\n", data.len())?;
     w.write_all(data)?;
     w.write_all(b"\r\n")?;
     w.flush()
 }
 
-fn sse(event: &str, data: &Value) -> Vec<u8> {
+pub(crate) fn sse(event: &str, data: &Value) -> Vec<u8> {
     format!("event: {event}\ndata: {data}\n\n").into_bytes()
 }
 
