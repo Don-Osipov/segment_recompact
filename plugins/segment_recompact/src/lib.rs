@@ -21,6 +21,8 @@ mod brief;
 mod eval;
 mod gateway;
 mod launcher;
+pub mod state;
+mod state_check;
 mod statusline;
 mod term;
 pub use accounting::*;
@@ -75,7 +77,9 @@ recompact version\n  \
 recompact resume    <session.jsonl | sessionId>\n  \
 recompact scan      [project-dir] [--estimate]\n  \
 recompact eval      points | run | report  (score how well resumed twins carry on,\n                      \
-on cut points in your own past sessions; `recompact eval` for usage)\n\n\
+on cut points in your own past sessions; `recompact eval` for usage)\n  \
+recompact state     <session.jsonl> | --for-twin <twin> | --points <points.json>\n                      \
+(the working-state block a compaction carries, and its checker)\n\n\
   Token numbers are context tokens (what /context shows), calibrated from the\n  \
   transcript's own usage records when it has them.\n\n\
   --keep K       number of most-recent turns kept verbatim (default 1)\n  \
@@ -2547,6 +2551,9 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         .rev()
         .find(|r| truthy(r, "recompactPreamble"))
         .cloned();
+    // The working-state block reads the raw history (and the prior preamble's stamp) before the
+    // preambles are stripped below.
+    let working_state = state::enabled().then(|| state::build(&active));
     // Old orientation preambles are pure boilerplate for the PREVIOUS generation; strip them
     // wholesale (and mint a fresh one below), the same way every unit-hashing path must.
     let records: Vec<Value> = active
@@ -2850,9 +2857,11 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         generation,
         assembled_at,
         snapshot: snapshot.as_ref(),
-        brief: state_brief(&records),
-        constraints: constraint_lane(&records),
+        // The working-state block carries asks, artifacts and the human's rules itself.
+        brief: if working_state.is_some() { Vec::new() } else { state_brief(&records) },
+        constraints: if working_state.is_some() { Vec::new() } else { constraint_lane(&records) },
         last_check: last_check(&records),
+        state: working_state.as_ref().and_then(|w| w.block.clone()),
     });
     let preamble = json!({
         "parentUuid": Value::Null,
@@ -2873,6 +2882,7 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         "recompactSource": {"sessionId": orig_session_id, "path": src_abs},
         "recompactSnapshot": snapshot.clone().unwrap_or(Value::Null),
         "recompactCalibration": profile.stamp(),
+        "recompactState": working_state.as_ref().map(|w| w.stamp.clone()).unwrap_or(Value::Null),
         "message": {
             "id": format!("msg_recompact_{}", uuid_v4().replace('-', "")),
             "role": "assistant",
