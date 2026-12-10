@@ -3249,6 +3249,23 @@ fn lineage_load(dir: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Every project dir's lineage sidecar under `root`, merged (the newest entry wins for a child
+/// named twice). A session moves between project dirs (a worktree has its own), and each twin is
+/// recorded beside the file it was cut from at the time, so one chain can span several sidecars.
+fn lineage_load_all(root: &Path) -> Map<String, Value> {
+    let at = |v: &Value| v.get("at").and_then(|a| a.as_u64()).unwrap_or(0);
+    let mut all = Map::new();
+    let Ok(entries) = fs::read_dir(root) else { return all };
+    for e in entries.flatten() {
+        for (k, v) in lineage_load(&e.path()) {
+            if all.get(&k).is_none_or(|old| at(old) < at(&v)) {
+                all.insert(k, v);
+            }
+        }
+    }
+    all
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5122,7 +5139,6 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
             return Some(h.to_path_buf());
         }
     }
-    let name = format!("{}.jsonl", session.strip_suffix(".jsonl").unwrap_or(session));
     let root = hint
         .and_then(|h| h.parent())
         .and_then(|d| d.parent())
@@ -5133,8 +5149,14 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
                 .ok()
                 .map(|h| PathBuf::from(h).join(".claude/projects"))
         })?;
+    newest_session_file(&root, session).or_else(|| locate_archived(session))
+}
+
+/// The newest `<session>.jsonl` in any project dir under `root`.
+pub fn newest_session_file(root: &Path, session: &str) -> Option<PathBuf> {
+    let name = format!("{}.jsonl", session.strip_suffix(".jsonl").unwrap_or(session));
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for e in fs::read_dir(&root).ok()?.flatten() {
+    for e in fs::read_dir(root).ok()?.flatten() {
         let p = e.path().join(&name);
         if let Ok(t) = fs::metadata(&p).and_then(|m| m.modified()) {
             if best.as_ref().is_none_or(|(bt, _)| t > *bt) {
@@ -5142,7 +5164,7 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
             }
         }
     }
-    best.map(|(_, p)| p).or_else(|| locate_archived(session))
+    best.map(|(_, p)| p)
 }
 
 /// The raw transcript a synthetic summary points at, surviving relocation: the recorded path, or
@@ -5727,25 +5749,141 @@ impl RecallCtx {
     /// bound id names the session before the switch, whose removed content is nothing: 51 of 158
     /// real queries searched "0 records". The bound session's newest live compacted descendant is
     /// the session the agent is in.
+    ///
+    /// The dir is re-derived on every call too. The server starts in the project dir of the cwd
+    /// it was launched from, and the session can then move to another one (entering a worktree
+    /// moves its transcript), where its twin and the sidecar entry naming it are written. A server
+    /// still bound to the first dir searched the untouched parent: "0 record(s)".
     pub fn live(&self) -> RecallCtx {
-        // Most sessions were never compacted: skip the branch scan (it reads every transcript's
-        // head) unless the sidecar names this session as a parent.
-        let compacted = |s: &str| {
-            lineage_load(&self.dir)
-                .values()
-                .any(|v| v.get("parent").and_then(|p| p.as_str()) == Some(s))
+        let Some(s) = self.session.as_deref() else {
+            return RecallCtx { dir: self.dir.clone(), session: None };
         };
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let Some(file) = live_session_file(root, s) else {
+            return RecallCtx { dir: self.dir.clone(), session: Some(s.to_string()) };
+        };
+        let sidecars = lineage_load_all(root);
+        let id = stem_of(&file);
+        // Most sessions were never compacted: skip the walk (its branch scan reads every
+        // transcript's head) unless a sidecar names this session as a parent.
+        let compacted = sidecars
+            .values()
+            .any(|v| v.get("parent").and_then(|p| p.as_str()) == Some(id.as_str()));
+        let head = if compacted { lineage_head_anywhere(root, file, &sidecars) } else { file };
         RecallCtx {
-            dir: self.dir.clone(),
-            session: self.session.as_deref().map(|s| {
-                if compacted(s) {
-                    lineage_latest(&self.dir, s)
-                } else {
-                    s.to_string()
-                }
-            }),
+            dir: head.parent().map(Path::to_path_buf).unwrap_or_else(|| self.dir.clone()),
+            session: Some(stem_of(&head)),
         }
     }
+}
+
+/// The transcript the session `id` is written to now, in any project dir under `root`: the newest
+/// `<id>.jsonl`, else the transcript whose records carry `"session_id": id`. A background session
+/// writes a transcript named for another id and stamps its own id on every record it adds; its
+/// tools get the stamped id, which names no file (11e5a79b, "no session \"fe2d7c57-…\"").
+pub fn live_session_file(root: &Path, id: &str) -> Option<PathBuf> {
+    if let Some(p) = newest_session_file(root, id) {
+        return Some(p);
+    }
+    if id.len() < 8 {
+        return None;
+    }
+    // The session being served wrote its last records moments ago, so its transcript is among
+    // the newest few under the root; read only their tails.
+    let mut recent: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for d in fs::read_dir(root).ok()?.flatten() {
+        let Ok(files) = fs::read_dir(d.path()) else { continue };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(t) = f.metadata().and_then(|m| m.modified()) {
+                recent.push((t, p));
+            }
+        }
+    }
+    recent.sort_by(|a, b| b.0.cmp(&a.0));
+    const TAIL: u64 = 1 << 20;
+    for (_, p) in recent.into_iter().take(128) {
+        let Ok(mut f) = fs::File::open(&p) else { continue };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > TAIL {
+            use std::io::Seek;
+            if f.seek(std::io::SeekFrom::Start(len - TAIL)).is_err() {
+                continue;
+            }
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let tail = String::from_utf8_lossy(&buf);
+        if !tail.contains(id) {
+            continue;
+        }
+        let stamped = tail.lines().filter(|l| l.contains(id)).any(|l| {
+            serde_json::from_str::<Value>(l)
+                .ok()
+                .is_some_and(|v| v.get("session_id").and_then(|s| s.as_str()) == Some(id))
+        });
+        if stamped {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// `lineage_latest` across project dirs: from `start`, follow the freshest twin (from every
+/// sidecar under `root`) or `/branch` copy until none is fresher. Same freshness rule as
+/// `lineage_latest`; files are found wherever they are now.
+fn lineage_head_anywhere(root: &Path, start: PathBuf, sidecars: &Map<String, Value>) -> PathBuf {
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let locate = |k: &str, v: &Value| -> Option<PathBuf> {
+        v.get("output")
+            .and_then(|o| o.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file() && stem_of(p) == k)
+            .or_else(|| newest_session_file(root, k))
+    };
+    let mut forks: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut cur = start;
+    while visited.insert(stem_of(&cur)) {
+        let id = stem_of(&cur);
+        let cur_mtime = mtime(&cur);
+        let fresh = |p: &Path| match (mtime(p), cur_mtime) {
+            (Some(child), Some(parent)) => child >= parent,
+            (child, _) => child.is_some(),
+        };
+        let twin = sidecars
+            .iter()
+            .filter(|(_, v)| v.get("parent").and_then(|p| p.as_str()) == Some(id.as_str()))
+            .filter_map(|(k, v)| {
+                let p = locate(k, v).filter(|p| fresh(p))?;
+                Some((v.get("at").and_then(|a| a.as_u64()).unwrap_or(0), p))
+            })
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, p)| p);
+        let dir = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+        let branch = forks
+            .entry(dir.clone())
+            .or_insert_with(|| fork_parents(&dir))
+            .iter()
+            .filter(|(_, p)| **p == id)
+            .map(|(k, _)| dir.join(format!("{k}.jsonl")))
+            .filter(|p| fresh(p))
+            .max_by_key(|p| mtime(p));
+        let next = match (twin, branch) {
+            (Some(t), Some(b)) => Some(if mtime(&b) > mtime(&t) { b } else { t }),
+            (t, b) => t.or(b),
+        };
+        match next {
+            Some(n) if stem_of(&n) != id => cur = n,
+            _ => break,
+        }
+    }
+    cur
 }
 
 impl From<&Path> for RecallCtx {
@@ -5996,18 +6134,34 @@ fn stem_of(p: &Path) -> String {
 /// Every transcript the session descends from: synthetic provenance, the preamble's recorded
 /// source (mask-only twins have no summaries to point home), the lineage sidecar, and the
 /// session a `/branch` or `--fork-session` copy was forked from. Nearest first.
+///
+/// No length cap: a session that runs for weeks passes 48 generations, and its oldest originals
+/// must stay searchable. Each session id is visited once, which also ends a cycle. The parent may
+/// sit in another project dir than its twin, so the sidecars of every dir under the start's root
+/// are read, not only the twin's own.
 pub fn lineage_files(start: &Path) -> Vec<PathBuf> {
+    let root_sidecars = start
+        .parent()
+        .and_then(Path::parent)
+        .map(lineage_load_all)
+        .unwrap_or_default();
+    let mut dir_sidecars: HashMap<PathBuf, Map<String, Value>> = HashMap::new();
     let mut order: Vec<PathBuf> = vec![start.to_path_buf()];
+    let mut queued: HashSet<String> = HashSet::from([stem_of(start)]);
     let mut i = 0;
-    while i < order.len() && order.len() < 64 {
+    while i < order.len() {
         let cur = order[i].clone();
         i += 1;
-        let Ok(records) = load_jsonl_soft(&cur) else { continue };
+        let Ok(records) = load_lineage_links(&cur) else { continue };
         let mut next = synth_sources(&records);
         if let Some(dir) = cur.parent() {
             let id = stem_of(&cur);
-            if let Some(parent) = lineage_load(dir)
+            let own = dir_sidecars
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| lineage_load(dir));
+            if let Some(parent) = own
                 .get(&id)
+                .or_else(|| root_sidecars.get(&id))
                 .and_then(|v| v.get("parent"))
                 .and_then(|v| v.as_str())
             {
@@ -6027,12 +6181,29 @@ pub fn lineage_files(start: &Path) -> Vec<PathBuf> {
             }
         }
         for p in next {
-            if !order.contains(&p) {
+            if queued.insert(stem_of(&p)) {
                 order.push(p);
             }
         }
     }
     order
+}
+
+/// The records of a transcript that can link it to another: provenance, the preamble's source and
+/// `forkedFrom`. Only lines naming one of those keys are parsed, so walking a long lineage does
+/// not parse every generation in full (the query loop does that once, afterwards).
+fn load_lineage_links(path: &Path) -> Result<Vec<Value>, String> {
+    let mut buf = String::new();
+    fs::File::open(path)
+        .and_then(|mut f| f.read_to_string(&mut buf))
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(buf
+        .lines()
+        .filter(|l| {
+            l.contains("\"recompactProvenance\"") || l.contains("\"recompactSource\"") || l.contains("\"forkedFrom\"")
+        })
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect())
 }
 
 /// Every record uuid in a session's history: the records it holds in any form, plus everything
@@ -6044,27 +6215,36 @@ fn history_uuids(start: &[Value]) -> HashSet<String> {
         .filter(|r| truthy(r, "recompactSynthetic"))
         .cloned()
         .collect();
+    // Each summary is expanded once, which bounds the walk however many generations there are;
+    // a fixed cap here silently dropped the oldest generations of a long-running session.
     let mut expanded: HashSet<String> = HashSet::new();
-    let mut files: HashMap<PathBuf, Vec<Value>> = HashMap::new();
+    // Per source file, only its summaries, by uuid: the walk never needs the rest.
+    let mut files: HashMap<PathBuf, HashMap<String, Value>> = HashMap::new();
     while let Some(syn) = frontier.pop() {
         let Some(id) = rec_uuid(&syn).map(str::to_string) else { continue };
-        if !expanded.insert(id) || expanded.len() > 50_000 {
+        if !expanded.insert(id) {
             continue;
         }
         let Some(prov) = syn.get("recompactProvenance") else { continue };
-        let covered: HashSet<String> = prov
+        let covered: Vec<String> = prov
             .get("coveredUuids")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         if let Some(src) = resolve_source(prov) {
-            let recs = files
-                .entry(src.clone())
-                .or_insert_with(|| load_jsonl_soft(&src).unwrap_or_default());
+            let synths = files.entry(src.clone()).or_insert_with(|| {
+                load_jsonl_soft(&src)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| truthy(r, "recompactSynthetic"))
+                    .filter_map(|r| Some((rec_uuid(&r)?.to_string(), r)))
+                    .collect()
+            });
             frontier.extend(
-                recs.iter()
-                    .filter(|r| truthy(r, "recompactSynthetic") && rec_uuid(r).is_some_and(|u| covered.contains(u)))
-                    .cloned(),
+                covered
+                    .iter()
+                    .filter(|u| !expanded.contains(*u))
+                    .filter_map(|u| synths.get(u).cloned()),
             );
         }
         known.extend(covered);
