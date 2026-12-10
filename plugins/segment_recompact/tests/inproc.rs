@@ -118,6 +118,21 @@ fn parallel_results_join_one_row_and_lost_blocks_are_counted() {
 }
 
 #[test]
+fn results_the_model_has_not_read_go_back_whole() {
+    let source = vec![
+        rec("user", &u(1), None, json!("read it")),
+        rec("assistant", &u(2), Some(&u(1)), json!([{"type": "tool_use", "id": "r1", "name": "Read", "input": {}}])),
+        rec("user", &u(3), Some(&u(2)), json!([{"type": "tool_result", "tool_use_id": "r1", "content": "THE FILE TEXT"}])),
+    ];
+    let mut twin = source.clone();
+    twin[2] = rec("user", &u(3), Some(&u(2)), json!([{"type": "tool_result", "tool_use_id": "r1", "content": "[recompact: elided 13 chars]"}]));
+    let (mut msgs, _) = twin_messages(&source, &twin, None);
+    assert_eq!(msgs[2]["toolResults"][0]["text"], "[recompact: elided 13 chars]");
+    restore_unseen_results(&source, &mut msgs);
+    assert_eq!(msgs[2]["toolResults"][0]["text"], "THE FILE TEXT");
+}
+
+#[test]
 fn an_earlier_brief_is_dropped_and_the_new_one_kept() {
     let old = "Done.\n\nThis transcript was compacted by segment_recompact on 2026-12-10 15:44 UTC (generation 1). How to read it: ...";
     let source = vec![

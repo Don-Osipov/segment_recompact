@@ -29,7 +29,7 @@ pub use anchor::*;
 pub use brief::*;
 pub use eval::{cmd_eval, EVAL_USAGE};
 pub use gateway::*;
-pub use inproc::{ascii_json, check_messages, cmd_inproc_twin, twin_messages, InprocStats};
+pub use inproc::{ascii_json, check_messages, cmd_inproc_twin, restore_unseen_results, twin_messages, InprocStats};
 pub use launcher::*;
 pub use statusline::{
     cmd_statusline, render_progress, status_line, with_statusline, without_statusline, wrapped_command,

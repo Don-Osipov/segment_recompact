@@ -182,6 +182,28 @@ pub fn twin_messages(
     (out, stats)
 }
 
+/// The engine compacts inside a turn too (`auto`), between a tool's result and the request that
+/// shows it to the model. The results in the last row are ones the model has not read yet, so
+/// they go back whole, whatever the twin made of them.
+pub fn restore_unseen_results(source: &[Value], messages: &mut [Value]) {
+    let Some(last) = messages.last_mut() else { return };
+    let Some(results) = last.get_mut("toolResults").and_then(|v| v.as_array_mut()) else { return };
+    let mut original: HashMap<String, String> = HashMap::new();
+    for r in source {
+        for b in blocks_of(r).iter().filter(|b| block_type(b) == "tool_result") {
+            if let Some(id) = b.get("tool_use_id").and_then(|v| v.as_str()) {
+                original.insert(id.to_string(), tool_result_text(b));
+            }
+        }
+    }
+    for res in results.iter_mut() {
+        let id = res.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(text) = original.get(&id) {
+            res["text"] = Value::String(text.clone());
+        }
+    }
+}
+
 /// Check the answer before the engine does: every tool use has its result in the next row, every
 /// result answers a use in the row before, and the engine's own user turns are all still there,
 /// in order.
@@ -352,7 +374,8 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
         .into_iter()
         .filter(|r| rec_uuid(r).is_some())
         .collect();
-    let (messages, stats) = twin_messages(&source, &twin, handles.as_ref());
+    let (mut messages, stats) = twin_messages(&source, &twin, handles.as_ref());
+    restore_unseen_results(&source, &mut messages);
     // A user turn whose images the twin elided is built, not kept: only the turns the twin left
     // whole are owed by handle.
     let whole: HashSet<&str> = messages.iter().filter_map(|m| m["handle"].as_str()).collect();
