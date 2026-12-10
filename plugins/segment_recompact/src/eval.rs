@@ -46,8 +46,12 @@ recompact eval run --arm NAME [--original] [--target 120k] [--summarize-with M |
 recompact eval run --mode steps --arm NAME [--context resume|real|empty] [--original | twin options]\n                        \
 [--steps 8] [--turns 2] [--samples 1] [--probes] [--dry] [--model claude-opus-5-5]\n                        \
 (step replay on --raw points: every real step of the next turns, sampled against the real reply)\n  \
-recompact eval report [results.jsonl ...] [--base ARM] [--compare OLD-ARM=NEW-ARM]\n                        \
-(compare the arms on their shared points)\n  \
+recompact eval points --corrections LABELS.json --out F  (freeze hand-labeled correction points)\n  \
+recompact eval run --mode corrections --arm NAME [--context resume|real] [--original | twin options]\n                        \
+[--samples 3] [--judge claude-sonnet-5-5 | --judge none] [--cache F] --points F\n                        \
+(at a step the owner corrected: does the arm avoid the mistake?)\n  \
+recompact eval report [results.jsonl ...] [--base ARM] [--compare OLD-ARM=NEW-ARM] [--labels F]\n                        \
+(compare the arms on their shared points; --labels: the judge against hand labels)\n  \
 recompact eval check SESSION.jsonl  (how many of a session's requests rebuild exactly)";
 
 /// What the Tier 2 hook answers every tool call with: not run, and stop the session.
@@ -252,6 +256,10 @@ fn eval_points(args: &[String]) -> i32 {
         return 1;
     }
 
+    if let Some(labels) = opt_str(&opts, "corrections") {
+        let sources = home.join("sources-corrections");
+        return crate::corrections::corrections_points(Path::new(labels), &out, &sources);
+    }
     let raw_mode = opts.contains_key("raw");
     let min_steps = opt_str(&opts, "min-steps").and_then(|s| s.parse().ok()).unwrap_or(3usize);
     let model_filter = opt_str(&opts, "model-filter").unwrap_or("opus-5-5").to_string();
@@ -605,6 +613,13 @@ pub(crate) struct Arm {
     pub(crate) twin_args: Vec<String>,
     /// `--mode steps`: the step replay (see `replay.rs`) instead of the first-action resume.
     pub(crate) steps: Option<crate::replay::StepOpts>,
+    /// `--mode corrections`: replay only each point's mistaken step (see `corrections.rs`).
+    pub(crate) corrections: bool,
+    /// The judge model for corrections (None: mechanical verdicts only).
+    pub(crate) judge: Option<String>,
+    /// `--cache F`: the summary cache this arm reads and grows, instead of the shared one in
+    /// the eval home (runs that share a home must not write each other's files).
+    pub(crate) cache: Option<PathBuf>,
 }
 
 fn eval_run(args: &[String]) -> i32 {
@@ -635,9 +650,10 @@ fn eval_run(args: &[String]) -> i32 {
     copts.threshold = 0;
     copts.force = true;
     copts.target = Some(opt_size(&opts, "target", DEFAULT_THRESHOLD));
+    let corrections = opt_str(&opts, "mode") == Some("corrections");
     let steps = match opt_str(&opts, "mode") {
         None | Some("first") => None,
-        Some("steps") => match crate::replay::step_opts(&opts) {
+        Some("steps") | Some("corrections") => match crate::replay::step_opts(&opts) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("eval: {e}");
@@ -645,7 +661,7 @@ fn eval_run(args: &[String]) -> i32 {
             }
         },
         Some(other) => {
-            eprintln!("eval: --mode {other}: use first or steps");
+            eprintln!("eval: --mode {other}: use first, steps or corrections");
             return 2;
         }
     };
@@ -673,9 +689,20 @@ fn eval_run(args: &[String]) -> i32 {
         tier0: opts.contains_key("tier0"),
         save_to: opt_str(&opts, "save-to").map(PathBuf::from),
         // One by default: a later sample reuses the first one's cached prompt only when both
-        // reach the same account, and through an account pool most did not.
-        samples: opt_str(&opts, "samples").and_then(|v| v.parse().ok()).unwrap_or(1usize).max(1),
+        // reach the same account, and through an account pool most did not. Corrections
+        // sample one step only, so three samples by default.
+        samples: opt_str(&opts, "samples")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(if corrections { 3 } else { 1usize })
+            .max(1),
         probe: opts.contains_key("probe"),
+        corrections,
+        judge: match opt_str(&opts, "judge") {
+            Some("none") => None,
+            Some(m) => Some(m.to_string()),
+            None => Some(crate::corrections::JUDGE_MODEL.to_string()),
+        },
+        cache: opt_str(&opts, "cache").map(PathBuf::from),
     });
     let out = opt_str(&opts, "out")
         .map(PathBuf::from)
@@ -746,6 +773,24 @@ fn eval_run(args: &[String]) -> i32 {
 fn summary_line(row: &Value) -> String {
     if row["ok"] != json!(true) {
         return format!("FAILED: {}", row["error"].as_str().unwrap_or("?"));
+    }
+    if row["mode"] == json!("corrections") {
+        let verdicts: Vec<String> = row["samples"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|s| format!("{}({})", s["verdict"].as_str().unwrap_or("?"), s["action"].as_str().unwrap_or("")))
+            .collect();
+        return format!(
+            "{} step {}, context {} msgs / {}k tokens, {}, ${:.2} (judge ${:.3})",
+            row["category"].as_str().unwrap_or("?"),
+            row["step"],
+            row["context_messages"],
+            row["context_tokens"].as_u64().unwrap_or(0) / 1000,
+            verdicts.join(" "),
+            row["cost_usd"].as_f64().unwrap_or(0.0),
+            row["judge_cost_usd"].as_f64().unwrap_or(0.0)
+        );
     }
     if row["mode"] == json!("steps") {
         let steps = row["steps"].as_array().cloned().unwrap_or_default();
@@ -835,7 +880,7 @@ pub(crate) fn write_session(path: &Path, records: &[Value], session_id: &str) ->
 /// compactions filled with the same model.
 pub(crate) fn arm_cache(arm: &Arm, origin_dir: Option<&str>) -> Option<PathBuf> {
     let model = arm.copts.summarize.as_ref()?.model.clone();
-    let path = eval_home().join(format!("summary-cache-{model}.json"));
+    let path = arm.cache.clone().unwrap_or_else(|| eval_home().join(format!("summary-cache-{model}.json")));
     if model == "haiku" {
         // Real compactions of this point's own session may have summarized the same units.
         let seed = origin_dir
@@ -909,6 +954,9 @@ fn arm_session(p: &Value, arm: &Arm, scratch: &Scratch, prefix: &[Value]) -> Res
 
 fn run_point(p: &Value, arm: &Arm) -> Result<Value, String> {
     if let Some(so) = &arm.steps {
+        if arm.corrections {
+            return run_point_corr(p, arm, so);
+        }
         return run_point_steps(p, arm, so);
     }
     let id = p["id"].as_str().unwrap_or("");
@@ -1060,27 +1108,19 @@ pub(crate) fn wanted_details(prefix: &[Value], future: &[Value]) -> (Vec<(u32, S
     (wanted, m.vocab)
 }
 
-/// One point on the step replay (`--mode steps`; see `replay.rs`).
-fn run_point_steps(p: &Value, arm: &Arm, so: &crate::replay::StepOpts) -> Result<Value, String> {
+/// An arm's context C for a replay point, as messages, and the records it came from (for the
+/// details measure): the real history, none, its tail, or what Claude Code renders for the
+/// arm's session file (the prefix, or a twin built from it).
+fn arm_history(
+    p: &Value,
+    arm: &Arm,
+    ctx: crate::replay::Ctx,
+    sp: &crate::replay::Split,
+    prefix: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     use crate::replay::{self, Ctx};
     let id = p["id"].as_str().unwrap_or("");
-    let source = PathBuf::from(p["source"].as_str().ok_or("point has no source")?);
-    let cut = p["cut"].as_str().ok_or("point has no cut")?;
-    let raw = replay::load_lines(&source);
-    let rp = replay::Replay::build(&raw);
-    let w = replay::find_window(&rp, &raw, cut, so.max_steps, so.turns)
-        .map_err(|e| format!("{e} (a point frozen without --raw has no request records)"))?;
-    let sp = replay::split(&rp, &w)?;
-    let (active, _) = select_active(raw.iter().filter(|v| !v.is_null()).cloned().collect());
-    let at = active
-        .iter()
-        .position(|r| rec_uuid(r) == Some(cut))
-        .ok_or_else(|| format!("cut {cut} is not on the active path of {}", source.display()))?;
-    let (prefix, future) = active.split_at(at);
-    let prior = replay::prior_calls(prefix);
-
-    let mut scratch_keep = None;
-    let (history, ctx_records): (Vec<Value>, Vec<Value>) = match so.ctx {
+    let out: (Vec<Value>, Vec<Value>) = match ctx {
         Ctx::Real => (sp.p.clone(), prefix.to_vec()),
         Ctx::Empty => (Vec::new(), Vec::new()),
         Ctx::Tail(n) => {
@@ -1099,15 +1139,73 @@ fn run_point_steps(p: &Value, arm: &Arm, so: &crate::replay::StepOpts) -> Result
                 let _ = fs::copy(&ctx_file, dir.join(format!("{id}.context.jsonl")));
             }
             let (ctx, _) = select_active(load_jsonl(&ctx_file));
-            scratch_keep = Some(scratch);
             (h, ctx)
         }
     };
-    drop(scratch_keep);
     if let Some(dir) = &arm.save_to {
         let _ = fs::create_dir_all(dir);
-        let _ = fs::write(dir.join(format!("{id}.history.json")), serde_json::to_string(&history).unwrap_or_default());
+        let _ = fs::write(dir.join(format!("{id}.history.json")), serde_json::to_string(&out.0).unwrap_or_default());
     }
+    Ok(out)
+}
+
+/// One correction point (`--mode corrections`; see `corrections.rs`): the arm's context, then
+/// only the step the owner corrected, sampled and graded.
+fn run_point_corr(p: &Value, arm: &Arm, so: &crate::replay::StepOpts) -> Result<Value, String> {
+    use crate::replay;
+    let source = PathBuf::from(p["source"].as_str().ok_or("point has no source")?);
+    let cut = p["cut"].as_str().ok_or("point has no cut")?;
+    let step = p["step"].as_u64().ok_or("not a correction point (no step)")? as usize;
+    let turns = p["turns"].as_u64().unwrap_or(1) as usize;
+    let raw = replay::load_lines(&source);
+    let rp = replay::Replay::build(&raw);
+    let w = replay::find_window(&rp, &raw, cut, step + 1, turns)?;
+    if w.steps.len() <= step {
+        return Err(format!("the window rebuilds {} step(s), not the mistaken step {step}", w.steps.len()));
+    }
+    let sp = replay::split(&rp, &w)?;
+    let (active, _) = select_active(raw.iter().filter(|v| !v.is_null()).cloned().collect());
+    let at = active
+        .iter()
+        .position(|r| rec_uuid(r) == Some(cut))
+        .ok_or_else(|| format!("cut {cut} is not on the active path of {}", source.display()))?;
+    let (prefix, _) = active.split_at(at);
+    let (history, ctx_records) = arm_history(p, arm, so.ctx, &sp, prefix)?;
+    let mut row = crate::corrections::replay_correction(
+        p,
+        &rp,
+        &w,
+        &sp,
+        &history,
+        &arm.model,
+        arm.judge.as_deref(),
+        arm.samples,
+        so.dry,
+    )?;
+    let calib = calibrate_lineage(prefix);
+    row["prefix_tokens"] = json!(calib.context_tokens(prefix));
+    row["arm_tokens_estimate"] = json!(calib.context_tokens(&ctx_records));
+    Ok(row)
+}
+
+/// One point on the step replay (`--mode steps`; see `replay.rs`).
+fn run_point_steps(p: &Value, arm: &Arm, so: &crate::replay::StepOpts) -> Result<Value, String> {
+    use crate::replay;
+    let source = PathBuf::from(p["source"].as_str().ok_or("point has no source")?);
+    let cut = p["cut"].as_str().ok_or("point has no cut")?;
+    let raw = replay::load_lines(&source);
+    let rp = replay::Replay::build(&raw);
+    let w = replay::find_window(&rp, &raw, cut, so.max_steps, so.turns)
+        .map_err(|e| format!("{e} (a point frozen without --raw has no request records)"))?;
+    let sp = replay::split(&rp, &w)?;
+    let (active, _) = select_active(raw.iter().filter(|v| !v.is_null()).cloned().collect());
+    let at = active
+        .iter()
+        .position(|r| rec_uuid(r) == Some(cut))
+        .ok_or_else(|| format!("cut {cut} is not on the active path of {}", source.display()))?;
+    let (prefix, future) = active.split_at(at);
+    let prior = replay::prior_calls(prefix);
+    let (history, ctx_records) = arm_history(p, arm, so.ctx, &sp, prefix)?;
     // The probes and the window's details come from the same human turns the steps span.
     let (wanted, _) = wanted_details(prefix, future);
     let mut humans = 0;
@@ -1388,6 +1486,18 @@ fn eval_report(args: &[String]) -> i32 {
     if rows.is_empty() {
         eprintln!("eval: no results yet; run `recompact eval run --arm NAME`");
         return 1;
+    }
+    let (corr, rows): (BTreeMap<String, BTreeMap<String, Value>>, BTreeMap<String, BTreeMap<String, Value>>) =
+        rows.into_iter().partition(|(_, pts)| pts.values().any(|v| v["mode"] == json!("corrections")));
+    if !corr.is_empty() {
+        println!("{}", crate::corrections::corrections_report(&corr, opt_str(&opts, "base")));
+        if let Some(f) = opt_str(&opts, "labels") {
+            let labels: Map<String, Value> =
+                fs::read_to_string(f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let all: Vec<Value> = corr.values().flat_map(|p| p.values().cloned()).collect();
+            let (n, agree) = crate::corrections::judge_agreement(&all, &labels);
+            println!("Judge against hand labels: {agree}/{n} samples agree ({:.0}%)", 100.0 * agree as f64 / n.max(1) as f64);
+        }
     }
     let (steps, first): (BTreeMap<String, BTreeMap<String, Value>>, BTreeMap<String, BTreeMap<String, Value>>) =
         rows.into_iter().partition(|(_, pts)| pts.values().any(|v| v["mode"] == json!("steps")));
