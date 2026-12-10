@@ -106,11 +106,100 @@ pub fn update_session(session: &str, f: impl FnOnce(&mut Value)) {
     write_state(&path, &v);
 }
 
+/// A Claude Code version, `2.1.341` or `2.1.341-dev.…`, as numbers.
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.trim().splitn(3, '.');
+    let num = |s: Option<&str>| -> Option<u64> {
+        let s = s?;
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    };
+    Some((num(parts.next())?, num(parts.next())?, num(parts.next())?))
+}
+
+/// Is `version` older than the first Claude Code seen with every call the switch in place makes
+/// (`$.session.compact` from a hook, `session.state`, `$.process.run`, ranged `$.fs.read`)? An
+/// unreadable version is not.
+pub fn below_inproc_floor(version: &str) -> bool {
+    parse_version(version).is_some_and(|v| v < (2, 1, MODULES_FLOOR_PATCH))
+}
+
+/// Why this claude cannot switch in place, from the module's report; empty when it can.
+fn inactive_reason(input: &Value) -> String {
+    let missing: Vec<String> = input
+        .get("missing")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if let Some(d) = get_s(input, "disabled") {
+        return d.to_string();
+    }
+    if !missing.is_empty() {
+        return format!("this Claude Code's hooks module API lacks {}", missing.join(", "));
+    }
+    if std::env::var("RECOMPACT_INPROC").is_ok_and(|v| v == "0") {
+        return "RECOMPACT_INPROC=0".to_string();
+    }
+    if let Some(v) = get_s(input, "version").filter(|v| below_inproc_floor(v)) {
+        return format!("Claude Code {v} is older than 2.1.{MODULES_FLOOR_PATCH}, the first build seen with every call the switch in place makes");
+    }
+    // Without a person at the prompt (`-p`, the SDK) the engine refuses the module's own
+    // `$.session.compact`, so recompact's mark and a typed /recompact cannot compact here; only
+    // Claude Code's own auto-compaction would reach the module.
+    if input.get("interactive") == Some(&json!(false)) && input.get("engine_auto") != Some(&json!(true)) {
+        return "a headless session (-p or the SDK) with Claude Code's auto-compaction off: Claude Code refuses \
+recompact's own compaction there"
+            .to_string();
+    }
+    String::new()
+}
+
+/// Remove what no running claude needs any more: process records whose claude ended, session
+/// records and prewarm notes untouched for a week whose claude ended, and the module's exchange
+/// files older than a day.
+pub fn prune_inproc() {
+    const DAY: u64 = 24 * 3600;
+    let age = |p: &Path| -> u64 {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    };
+    let entries = |dir: &str| -> Vec<PathBuf> {
+        fs::read_dir(inproc_dir().join(dir))
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect())
+            .unwrap_or_default()
+    };
+    for p in entries("pids") {
+        if p.extension().is_some_and(|x| x == "json") && read_json(&p).is_none_or(|r| !same_process(&r)) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    for p in entries("sessions") {
+        if age(&p) < 7 * DAY {
+            continue;
+        }
+        let alive = p.extension().is_some_and(|x| x == "json")
+            && !p.to_string_lossy().ends_with(".prewarm.json")
+            && read_json(&p).is_some_and(|r| same_process(&r));
+        if !alive {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    for p in entries("work") {
+        if age(&p) >= DAY {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 /// `recompact hook inproc-start`: the hooks module's report at session start. Input: the
 /// session, its transcript, Claude Code's version, whether a person is at the prompt, why the
 /// module is off (`disabled`) or which calls it lacks (`missing`), and the engine's own
 /// auto-compaction (`engine_auto`, `engine_auto_at`). The claude is this process's parent (the
-/// module runs the binary directly), unless `pid` names it. Answers `{active, why}`.
+/// module runs the binary directly), unless `pid` names it. Answers `{active, why, pid}`.
 pub fn on_inproc_start(input: &Value) -> Value {
     let Some(session) = hook_session(input) else {
         return json!({"active": false, "why": "no session id"});
@@ -118,20 +207,8 @@ pub fn on_inproc_start(input: &Value) -> Value {
     let pid = get_u(input, "pid")
         .map(|p| p as u32)
         .unwrap_or_else(std::os::unix::process::parent_id);
-    let missing: Vec<String> = input
-        .get("missing")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    let why = if let Some(d) = get_s(input, "disabled") {
-        d.to_string()
-    } else if !missing.is_empty() {
-        format!("this Claude Code's hooks module API lacks {}", missing.join(", "))
-    } else if std::env::var("RECOMPACT_INPROC").is_ok_and(|v| v == "0") {
-        "RECOMPACT_INPROC=0".to_string()
-    } else {
-        String::new()
-    };
+    prune_inproc();
+    let why = inactive_reason(input);
     let active = why.is_empty();
     let transcript = hook_transcript(input);
     let cap = json!({
@@ -163,7 +240,24 @@ pub fn on_inproc_start(input: &Value) -> Value {
             v["start_tokens"] = json!(start_tokens);
         }
     });
-    json!({"active": active, "why": why})
+    json!({"active": active, "why": why, "pid": pid})
+}
+
+/// Turn the switch in place off for `session` and its claude: the module found it cannot act
+/// there after all. The old path runs again for them.
+fn set_inactive(rec: &Value, session: &str, why: &str) {
+    if let Some(pid) = get_u(rec, "pid").map(|p| p as u32) {
+        let path = pid_state_path(pid);
+        if let Some(mut p) = read_json(&path) {
+            p["active"] = json!(false);
+            p["why"] = json!(why);
+            write_state(&path, &p);
+        }
+    }
+    update_session(session, |v| {
+        v["active"] = json!(false);
+        v["why"] = json!(why);
+    });
 }
 
 /// The in-place record of `session` when the calling claude compacts in place, else None: the
@@ -202,6 +296,13 @@ pub fn active_with(session: Option<&str>, claude_pid: Option<u32>) -> Option<Val
                 return None;
             }
             if rec.get("active") != Some(&json!(true)) || !same_process(&rec) {
+                return None;
+            }
+            // The process record is the module's word for the whole claude: one it removed or
+            // turned off (a report that failed, a call the engine refused) ends every session of
+            // that claude, whatever their own records still say.
+            let pid = get_u(&rec, "pid").map(|p| p as u32)?;
+            if read_json(&pid_state_path(pid)).is_none_or(|p| p.get("active") != Some(&json!(true))) {
                 return None;
             }
             rec
@@ -246,9 +347,10 @@ pub fn claude_may_load_modules() -> bool {
     }
 }
 
-/// The oldest 2.1 build seen switching in place is 2.1.335; 2.1.300 loads the module but lacks a
-/// call it makes, so builds below 2.1.300 are not waited for.
-const MODULES_FLOOR_PATCH: u64 = 300;
+/// The oldest 2.1 build seen switching in place is 2.1.335 (docs/INPROC.md, "Shipping"); 2.1.300
+/// loads the module but lacks a call it makes. The module reports itself off below this build, so
+/// such builds are not waited for either.
+const MODULES_FLOOR_PATCH: u64 = 335;
 
 /// Queue a compaction for the hooks module: it compacts when the session next goes idle.
 pub fn queue(session: &str, reason: &str, kick: bool) {
@@ -345,12 +447,22 @@ pub fn on_inproc_due(input: &Value) -> Value {
     let no = |why: &str| json!({"compact": false, "reason": why});
     let Some(session) = hook_session(input) else { return no("no session id") };
     let Some(rec) = active_for(Some(session)) else { return no("not in place") };
+    if let Some(t) = hook_transcript(input) {
+        sweep_killed_build(&rec, session, &t);
+    }
     if let Some(a) = input.get("engine_auto").filter(|v| v.is_boolean()) {
         let at = input.get("engine_auto_at").cloned().unwrap_or(Value::Null);
         update_session(session, |v| {
             v["engine_auto"] = a.clone();
             v["engine_auto_at"] = at;
         });
+        // Headless, the module can act only on Claude Code's own compactions: with those
+        // turned off since the start, nothing would compact this session in place.
+        if rec.get("interactive") == Some(&json!(false)) && a != &json!(true) {
+            let why = inactive_reason(&json!({"interactive": false, "engine_auto": a}));
+            set_inactive(&rec, session, &why);
+            return no(&why);
+        }
     }
     let mut rec = rec;
     if let Some(w) = get_u(input, "window").filter(|&w| w > 0) {
@@ -377,6 +489,12 @@ pub fn on_inproc_due(input: &Value) -> Value {
             v.as_object_mut().map(|o| o.remove("pending"));
         });
         let kick = p.get("kick") == Some(&json!(true));
+        // A compaction of Claude Code's own (its threshold inside the turn, a /compact) already
+        // answered the request: no second one. The agent that asked to be told to continue still is.
+        if p.get("compacted") == Some(&json!(true)) {
+            return json!({"compact": false, "kick": kick, "reason": "already compacted in place since it was queued",
+                          "prompt": kick_prompt(kick)});
+        }
         return json!({"compact": true, "kick": kick, "reason": get_s(&p, "reason").unwrap_or("queued"),
                       "prompt": kick_prompt(kick)});
     }
@@ -392,19 +510,49 @@ pub fn on_inproc_due(input: &Value) -> Value {
     let start = get_u(&rec, "start_tokens");
     let (at, _, target) = launcher::thresholds_from(&config, start, session, &model, live);
     prewarm_if_due(&rec, &config, on, session, &transcript, live, at, target);
+    let nudged = rec.get("nudged").is_some_and(|n| n.is_object());
     // With its auto-compaction off, Claude Code does not compact at the window's end: the turn
     // ends in "Prompt is too long", and so would every prompt after it. The session is at the
-    // window whatever recompact's own setting says, so it compacts now and carries on.
+    // window whatever recompact's own setting says, so it compacts now.
     let window = get_u(&rec, "window").unwrap_or(0);
-    if window > 0 && live * 2 >= window {
+    let overflow = ended_in_prompt_too_long(&transcript);
+    if !overflow && rec.get("rescued").is_some() {
+        // A turn ended normally since the last rescue: the next overflow may be rescued again.
+        update_session(session, |v| {
+            v.as_object_mut().map(|o| o.remove("rescued"));
+        });
+    }
+    if window > 0 && (overflow || live * 2 >= window) {
         let (records, _) = select_active(load_jsonl(&transcript));
         // The output that overflowed was never sent, so no usage counts it (and the error reply
         // records a usage of 0): estimate the whole conversation.
         let calib = calibrate_lineage(&records);
         let size = calib.current_tokens(&records).max(calib.context_tokens(&records)).max(live);
-        if at_window_end("plugin", size, window) {
-            return json!({"compact": true, "kick": true, "reason": format!("{} at a {} window", fmt_k(size), fmt_k(window)),
-                          "prompt": kick_prompt(true)});
+        if overflow || at_window_end("plugin", size, window) {
+            // A twin that came out at the window's end already would end the next request in
+            // the same error: compacting again cannot help.
+            if let Some(t) = rec.pointer("/last_twin/tokens").and_then(|v| v.as_u64()).map(|t| t as usize) {
+                if t * 100 >= window * 85 {
+                    return no(&format!(
+                        "the last in-place twin was already {} of a {} window; another would not help",
+                        fmt_k(t),
+                        fmt_k(window)
+                    ));
+                }
+            }
+            // The session is told to carry on only where its work was cut off: the API refused
+            // the turn as too long, or the agent ended its turn at the checkpoint it was asked
+            // for. A turn that ended on its own (a question to the person) waits for the person.
+            // After one such prompt the next is sent only once a turn has ended normally, so a
+            // twin that refills the window cannot loop.
+            let looped = overflow && rec.get("rescued").is_some();
+            let kick = !looped && (overflow || nudged);
+            if kick {
+                update_session(session, |v| v["rescued"] = json!({"at": crate::now_unix(), "size": size}));
+            }
+            return json!({"compact": true, "kick": kick, "reason": format!("{} at a {} window{}", fmt_k(size), fmt_k(window),
+                              if looped { "; not told to continue: the turn after the last rescue overflowed too" } else { "" }),
+                          "prompt": kick_prompt(kick)});
         }
     }
     if !on {
@@ -413,9 +561,81 @@ pub fn on_inproc_due(input: &Value) -> Value {
     if live < at {
         return json!({"compact": false, "reason": format!("{} < {}", fmt_k(live), fmt_k(at))});
     }
-    let kick = rec.get("nudged").is_some_and(|n| n.is_object());
-    json!({"compact": true, "kick": kick, "reason": format!("{} ≥ {}", fmt_k(live), fmt_k(at)),
-           "prompt": kick_prompt(kick)})
+    json!({"compact": true, "kick": nudged, "reason": format!("{} ≥ {}", fmt_k(live), fmt_k(at)),
+           "prompt": kick_prompt(nudged)})
+}
+
+/// Did the main conversation's last turn end on the API's refusal of a prompt too long for the
+/// window? Claude Code records that as an assistant row of its own (`isApiErrorMessage`,
+/// `apiError: prompt_too_long`, text "Prompt is too long").
+pub fn ended_in_prompt_too_long(transcript: &Path) -> bool {
+    let last = launcher::find_back(transcript, |r| {
+        matches!(rec_type(r), "user" | "assistant") && !truthy(r, "isSidechain") && !truthy(r, "isMeta")
+    });
+    let Some(r) = last else { return false };
+    if rec_type(&r) != "assistant" || !truthy(&r, "isApiErrorMessage") {
+        return false;
+    }
+    get_s(&r, "apiError") == Some("prompt_too_long")
+        || blocks_of(&r).iter().any(|b| {
+            b.get("text").and_then(|t| t.as_str()).is_some_and(|t| t.to_ascii_lowercase().contains("prompt is too long"))
+        })
+}
+
+/// The lineage entries in `dir` whose parent is `session`: (child, when recorded).
+fn lineage_children(dir: &Path, session: &str) -> Vec<(String, u64)> {
+    read_json(&dir.join(".recompact-lineage.json"))
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, e)| get_s(e, "parent") == Some(session))
+        .map(|(k, e)| (k, e.get("at").and_then(|a| a.as_u64()).unwrap_or(0)))
+        .collect()
+}
+
+/// A twin build that was killed (the module's wait ran out, the machine stopped) may have left
+/// its twin in the project folder, with a lineage entry: `/resume` would list it, and `continue`
+/// would follow it. Undo what such a build left, once its process is gone.
+pub fn sweep_killed_build(rec: &Value, session: &str, transcript: &Path) {
+    let Some(b) = rec.get("building").filter(|b| b.is_object()) else { return };
+    if get_u(b, "pid").is_some_and(|p| launcher::pid_alive(p as u32)) {
+        return;
+    }
+    let since = b.get("at").and_then(|a| a.as_u64()).unwrap_or(0);
+    let dir = transcript.parent().unwrap_or(Path::new("."));
+    let stored = twin_index(&twin_store(dir));
+    for (child, at) in lineage_children(dir, session) {
+        if at >= since && !stored.contains_key(&child) {
+            eprintln!("inproc: removing twin {child} left by a build that was stopped");
+            discard_twin(dir, &child);
+        }
+    }
+    update_session(session, |v| {
+        v.as_object_mut().map(|o| o.remove("building"));
+    });
+}
+
+/// While a twin is built: the session record says so, and the mark goes when the build ends,
+/// however it ends, short of the process being killed (then `sweep_killed_build` undoes it).
+struct Building {
+    session: String,
+}
+
+impl Building {
+    fn start(session: &str) -> Building {
+        update_session(session, |v| {
+            v["building"] = json!({"at": crate::now_unix(), "pid": std::process::id()});
+        });
+        Building { session: session.to_string() }
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        update_session(&self.session, |v| {
+            v.as_object_mut().map(|o| o.remove("building"));
+        });
+    }
 }
 
 /// PostToolUse in a session that compacts in place. Deep into one long turn, ask the agent to
@@ -553,22 +773,39 @@ pub fn store_twin(project_dir: &Path, twin: &str, session: &str, generation: u64
     }
     // Its push index goes with it (the session's own hooks do not read a twin's index).
     let _ = fs::rename(crate::push_index_path(&from), crate::push_index_path(&to));
-    let mut index = twin_index(&store);
-    index.insert(
-        twin.to_string(),
-        json!({"session": session, "generation": generation, "at": crate::now_unix(),
-               "source": project_dir.join(format!("{session}.jsonl"))}),
-    );
-    write_json(&store.join("index.json"), &Value::Object(index));
+    let entry = json!({"session": session, "generation": generation, "at": crate::now_unix(),
+                       "source": project_dir.join(format!("{session}.jsonl"))});
+    change_twin_index(&store, |index| {
+        index.insert(twin.to_string(), entry);
+    });
     Some(to)
 }
 
-fn unstore_twin(project_dir: &Path, twin: &str) {
-    let store = twin_store(project_dir);
-    let mut index = twin_index(&store);
-    if index.remove(twin).is_some() {
-        write_json(&store.join("index.json"), &Value::Object(index));
+/// Read, change and write back a store's index under an exclusive lock: two sessions of one
+/// project compact at once, and one must not write back an index without the other's twin.
+fn change_twin_index(store: &Path, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    use std::os::unix::io::AsRawFd;
+    let _ = fs::create_dir_all(store);
+    let lock = fs::OpenOptions::new().create(true).write(true).truncate(false).open(store.join("index.lock"));
+    let locked = lock.as_ref().is_ok_and(|l| unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX) } == 0);
+    let mut index = twin_index(store);
+    f(&mut index);
+    // A temp name of this thread's own: write_json's is per process.
+    let tmp = store.join(format!("index.json.{}.{:?}.tmp", std::process::id(), std::thread::current().id()));
+    if fs::write(&tmp, Value::Object(index).to_string()).is_ok() {
+        let _ = fs::rename(&tmp, store.join("index.json"));
     }
+    if locked {
+        if let Ok(l) = &lock {
+            unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+fn unstore_twin(project_dir: &Path, twin: &str) {
+    change_twin_index(&twin_store(project_dir), |index| {
+        index.remove(twin);
+    });
 }
 
 /// A session's in-place record, whether or not its claude still runs (`{}` when none).
@@ -1010,10 +1247,16 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
     let dir = given.parent().unwrap_or(Path::new(".")).to_path_buf();
     let id = given.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
 
+    // The module writes at most 4 MiB per call, so a long session's rows come in parts:
+    // `<handles>.0`, `<handles>.1`, … (`--handles-parts N`), one JSON text cut in pieces.
+    let parts: Option<usize> = opts.get("handles-parts").and_then(|v| v.as_str()).and_then(|s| s.parse().ok());
     let engine_rows: Option<Vec<Value>> = opts
         .get("handles")
         .and_then(|v| v.as_str())
-        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|p| match parts {
+            Some(n) => (0..n).map(|i| fs::read_to_string(format!("{p}.{i}")).ok()).collect::<Option<String>>(),
+            None => fs::read_to_string(p).ok(),
+        })
         .and_then(|s| serde_json::from_str(&s).ok());
     let handles: Option<HashSet<String>> = engine_rows.as_ref().map(|rows| {
         rows.iter().filter_map(|r| r["handle"].as_str().map(String::from)).collect()
@@ -1069,7 +1312,14 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
     let calib = calibrate_lineage(&live);
     let now = calib.current_tokens(&live);
     let conversation = now.saturating_sub(calib.overhead);
+    sweep_killed_build(&session_record(&id), &id, &given);
     let rec = session_record(&id);
+    let _building = Building::start(&id);
+    // The module waits two minutes for this answer, then kills the build and lets Claude Code
+    // compact. Summaries not written by the budget are masked instead, so the answer comes in
+    // time (`--budget-secs`, 90 by default).
+    let budget = opts.get("budget-secs").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()).unwrap_or(90u64);
+    let _deadline = crate::SummarizeDeadline::set(Duration::from_secs(budget));
     let model = live_status(&given).map(|s| s.1).unwrap_or_default();
     let config = config_for(&rec, &id, &model, now);
     let (_, _, mark_target) = launcher::thresholds_from(&config, None, &id, &model, now);
@@ -1194,6 +1444,16 @@ output; it compacts at the next turn boundary",
         if let Some(o) = v.as_object_mut() {
             o.remove("nudged");
             o.remove("deferred");
+        }
+        // A request queued before this compaction (a `/recompact` or `recompact handoff` in
+        // the turn) is answered by it: the module must not compact again when the turn ends.
+        // An agent that asked to be told to continue still is.
+        if trigger != "plugin" {
+            if v.pointer("/pending/kick") == Some(&json!(true)) {
+                v["pending"]["compacted"] = json!(true);
+            } else if let Some(o) = v.as_object_mut() {
+                o.remove("pending");
+            }
         }
     });
     let body = json!({

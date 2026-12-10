@@ -95,6 +95,9 @@ fn the_module_report_makes_the_session_and_the_process_in_place() {
 fn a_record_from_a_process_that_ended_counts_for_nothing() {
     isolate();
     let s = session_id();
+    // A session record counts while its claude's own record stands.
+    on_inproc_start(&json!({"session_id": session_id(), "version": "2.1.341", "interactive": true,
+                            "pid": std::process::id()}));
     // A pid that names no running process.
     let mut child = std::process::Command::new("true").spawn().unwrap();
     let dead = child.id();
@@ -313,6 +316,14 @@ fn a_turn_that_ended_at_the_window_is_compacted_whatever_the_setting() {
     update_session(&s, |v| v["window"] = json!(200_000));
     transcript(&dir, &s, 190_000);
     let d = on_inproc_due(&json!({"session_id": s, "transcript_path": t, "tokens": 190_000}));
+    assert_eq!(d["compact"], true, "{d}");
+    assert_eq!(d["prompt"], Value::Null, "a turn that ended on its own waits for the person");
+    // The API refused the next turn as too long: the cut-off work goes on.
+    append(&t, &[json!({"type": "assistant", "uuid": uuid_v4(), "parentUuid": null, "sessionId": s, "isSidechain": false,
+                        "isApiErrorMessage": true, "apiError": "prompt_too_long",
+                        "message": {"id": uuid_v4(), "role": "assistant", "model": "<synthetic>", "type": "message",
+                                    "content": [{"type": "text", "text": "Prompt is too long"}]}})]);
+    let d = on_inproc_due(&json!({"session_id": s, "transcript_path": t, "tokens": 0}));
     assert_eq!(d["compact"], true, "{d}");
     assert_eq!(d["prompt"], KICK_PROMPT, "and the cut-off work goes on");
     let roomy = session_id();

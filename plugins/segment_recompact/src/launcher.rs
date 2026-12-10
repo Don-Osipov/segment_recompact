@@ -684,7 +684,7 @@ fn read_tail(path: &Path, max: u64) -> Option<String> {
 
 /// The last record of the transcript that `pick` takes. Read often while a switch waits: a small
 /// tail answers almost always.
-fn find_back(transcript: &Path, pick: impl Fn(&Value) -> bool) -> Option<Value> {
+pub(crate) fn find_back(transcript: &Path, pick: impl Fn(&Value) -> bool) -> Option<Value> {
     for window in [64u64 << 10, 4 << 20] {
         let tail = read_tail(transcript, window)?;
         for line in tail.lines().rev() {
@@ -1460,12 +1460,17 @@ pub fn on_prompt_in(shell: Option<Shell>, input: &Value) -> Option<Value> {
         return None;
     }
     // In a claude that compacts in place, the hooks module takes a typed /recompact before this
-    // hook sees it. One that reaches here (typed while a turn ran, say) is queued for the module,
-    // which compacts when the session next goes idle.
+    // hook sees it; one it cannot act on, it reports off, so no record says in place here. One
+    // that still reaches here is queued for the module, which takes the queue when a turn ends.
     if let Some(session) = hook_session(input) {
         if crate::inproc::active_for(Some(session)).is_some() {
             crate::inproc::queue(session, "manual", false);
-            return Some(block("recompact · compacts in place when this turn ends"));
+            let busy = hook_transcript(input).is_some_and(|t| !turn_ended(&t));
+            return Some(block(if busy {
+                "recompact · queued: compacts in place when this turn ends"
+            } else {
+                "recompact · queued: compacts in place when the next turn ends; type /compact to compact now"
+            }));
         }
     }
     let shell = shell?;

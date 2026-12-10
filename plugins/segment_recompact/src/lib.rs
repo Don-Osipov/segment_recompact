@@ -43,6 +43,7 @@ pub use inproc::{
     on_inproc_start, path_report, pid_state_path, process_started, queue, restore_unseen_results,
     session_state_path, stored_twins, twin_messages, twin_store, update_session, InprocStats,
 };
+pub use inproc::{below_inproc_floor, ended_in_prompt_too_long, prune_inproc, store_twin, sweep_killed_build};
 pub use launcher::*;
 pub use statusline::{
     cmd_statusline, render_progress, status_line, with_statusline, without_statusline, wrapped_command,
@@ -5210,10 +5211,48 @@ struct BatchJob {
     prompt: String,
 }
 
+static SUMMARIZE_DEADLINE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// A time by which summarizing stops, for as long as the value lives: a call under way then is
+/// killed and a later one fails at once, and the units they carried are masked, as for any batch
+/// that brought nothing back. The in-place build sets it, because the hooks module stops waiting.
+pub struct SummarizeDeadline(());
+
+impl SummarizeDeadline {
+    pub fn set(within: std::time::Duration) -> SummarizeDeadline {
+        *SUMMARIZE_DEADLINE.lock().unwrap() = Some(std::time::Instant::now() + within);
+        SummarizeDeadline(())
+    }
+}
+
+impl Drop for SummarizeDeadline {
+    fn drop(&mut self) {
+        *SUMMARIZE_DEADLINE.lock().unwrap() = None;
+    }
+}
+
+/// How long the next summarizer call may run: `RECOMPACT_SUMMARIZE_TIMEOUT` seconds (300 by
+/// default), and no later than the deadline. None: the deadline has passed.
+fn summarize_call_limit() -> Option<std::time::Duration> {
+    let per_call = std::env::var("RECOMPACT_SUMMARIZE_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| *s > 0.0)
+        .map(std::time::Duration::from_secs_f64)
+        .unwrap_or(std::time::Duration::from_secs(300));
+    match *SUMMARIZE_DEADLINE.lock().unwrap() {
+        Some(at) => at.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()).map(|d| d.min(per_call)),
+        None => Some(per_call),
+    }
+}
+
+const SUMMARIZE_TIMED_OUT: &str = "timed out";
+
 /// One headless call, run from an empty temp cwd with no MCP servers so per-call overhead is a
 /// few seconds and zero side processes (the naive per-unit version from the prototype spawned a
-/// project's whole MCP fleet per call).
+/// project's whole MCP fleet per call). A call that outlasts its limit is killed.
 fn call_claude_once(bin: &str, model: &str, prompt: &str, keys: Option<&[String]>) -> Result<String, String> {
+    let limit = summarize_call_limit().ok_or_else(|| format!("{SUMMARIZE_TIMED_OUT}: the time for summarizing is up"))?;
     let system = summarizer_system();
     // Structured output: the reply must be this object. Instructions alone did not hold: on a
     // real batch Haiku answered the transcript in 2 of 3 tries, and in 0 of 2 with the schema.
@@ -5250,23 +5289,45 @@ fn call_claude_once(bin: &str, model: &str, prompt: &str, keys: Option<&[String]
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot spawn {bin}: {e}"))?;
-    {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        stdin
-            .write_all(prompt.as_bytes())
-            .map_err(|e| e.to_string())?;
+    // Writing and reading on threads of their own, so a child that stops reading or writing
+    // cannot hold this call past its limit.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let text = prompt.to_string();
+    std::thread::spawn(move || {
+        let _ = stdin.write_all(text.as_bytes());
+    });
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s;
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{SUMMARIZE_TIMED_OUT} after {:.0}s", limit.as_secs_f64()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("{bin} exited {status}"));
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!("{bin} exited {}", out.status));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// One summarizer call. A Claude Code too old for `--json-schema` exits with an error on it, so
-/// such a failure is tried once more without the schema.
+/// such a failure is tried once more without the schema; a call that ran out of time is not.
 fn call_claude_stdin(bin: &str, model: &str, prompt: &str, keys: &[String]) -> Result<String, String> {
     call_claude_once(bin, model, prompt, Some(keys)).or_else(|e| {
+        if e.starts_with(SUMMARIZE_TIMED_OUT) {
+            return Err(e);
+        }
         call_claude_once(bin, model, prompt, None).map_err(|e2| format!("{e}; without the schema: {e2}"))
     })
 }
