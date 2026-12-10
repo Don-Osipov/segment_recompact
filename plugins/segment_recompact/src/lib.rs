@@ -1109,7 +1109,22 @@ pub fn plan_ex(records: &[Value], segs: &[Segment], keep: usize, epochs: bool) -
 // ------------------------------------------------------------------------------------------- I/O
 
 /// A transcript's text; an archived one whose original is gone is stored gzipped (`.jsonl.gz`).
+/// The archive can compress `x.jsonl` (or put a longer plain copy in place of `x.jsonl.gz`)
+/// between a lookup and this read, so a path that has just gone is read under its other name.
 pub fn read_text(path: &Path) -> std::io::Result<String> {
+    match read_text_at(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let other = match path.to_str().and_then(|s| s.strip_suffix(".gz")) {
+                Some(plain) => PathBuf::from(plain),
+                None => gz_path(path),
+            };
+            read_text_at(&other).map_err(|_| e)
+        }
+        r => r,
+    }
+}
+
+fn read_text_at(path: &Path) -> std::io::Result<String> {
     let mut buf = String::new();
     let f = fs::File::open(path)?;
     if path.extension().and_then(|e| e.to_str()) == Some("gz") {
@@ -3960,17 +3975,33 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Keep one file: a hard link, or a copy across volumes. An existing archived copy is replaced
-/// only by a longer original (a transcript only grows), never by a shorter one.
+/// The length of the text a file holds: for a `.gz`, the uncompressed length its trailer records
+/// (modulo 4 GiB, far above any transcript).
+fn text_len(p: &Path) -> Option<u64> {
+    let len = fs::metadata(p).ok()?.len();
+    if p.extension().and_then(|e| e.to_str()) != Some("gz") {
+        return Some(len);
+    }
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(p).ok()?;
+    f.seek(SeekFrom::Start(len.checked_sub(4)?)).ok()?;
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b) as u64)
+}
+
+/// Keep one file: a hard link, or a copy across volumes. An existing archived copy, plain or
+/// gzipped, is replaced only by a longer original (a transcript only grows), never by a shorter
+/// one; a gzipped copy that a longer original replaces is removed.
 fn archive_file(src: &Path, dst: &Path) -> bool {
-    if !src.is_file() || same_file(src, dst) || gz_path(dst).exists() {
+    if !src.is_file() || same_file(src, dst) {
         return false;
     }
     let src_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    if let Ok(m) = fs::metadata(dst) {
-        if m.len() >= src_len {
-            return false;
-        }
+    let gz = gz_path(dst);
+    let have = [dst, gz.as_path()].iter().filter_map(|p| text_len(p)).max();
+    if have.is_some_and(|h| h >= src_len) {
+        return false;
     }
     let Some(parent) = dst.parent() else { return false };
     if fs::create_dir_all(parent).is_err() {
@@ -3979,15 +4010,47 @@ fn archive_file(src: &Path, dst: &Path) -> bool {
     let tmp = parent.join(format!(".{}.{}", dst.file_name().and_then(|n| n.to_str()).unwrap_or("x"), uuid_v4()));
     let made = fs::hard_link(src, &tmp).is_ok() || fs::copy(src, &tmp).is_ok();
     if made && fs::rename(&tmp, dst).is_ok() {
+        let _ = fs::remove_file(&gz);
         return true;
     }
     let _ = fs::remove_file(&tmp);
     false
 }
 
+/// Beside each project folder's archive: the project folders its files were archived from, one
+/// per line. `compress_orphans` gzips a file only when none of them holds its original any more.
+const ARCHIVE_SOURCES: &str = ".recompact-sources";
+
+fn archive_sources(archive_dir: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(archive_dir.join(ARCHIVE_SOURCES))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn note_archive_source(archive_dir: &Path, project_dir: &Path) {
+    let mut have = archive_sources(archive_dir);
+    if have.iter().any(|p| p == project_dir) || fs::create_dir_all(archive_dir).is_err() {
+        return;
+    }
+    have.push(project_dir.to_path_buf());
+    let body: String = have.iter().map(|p| format!("{}\n", p.display())).collect();
+    let tmp = archive_dir.join(format!("{ARCHIVE_SOURCES}.{}", uuid_v4()));
+    if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, archive_dir.join(ARCHIVE_SOURCES)).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&tmp);
+}
+
 /// Archive one original and its subagent transcripts (`<id>/subagents/*`). Returns files kept.
 pub fn archive_session(src: &Path) -> usize {
     let Some(dst) = archive_target(src) else { return 0 };
+    if let (Some(adir), Some(pdir)) = (dst.parent(), src.parent()) {
+        let pdir = fs::canonicalize(pdir).unwrap_or_else(|_| pdir.to_path_buf());
+        note_archive_source(adir, &pdir);
+    }
     let mut n = archive_file(src, &dst) as usize;
     let sub = src.with_extension("").join("subagents");
     if let (Ok(entries), Some(dst_dir)) = (fs::read_dir(&sub), dst.parent()) {
@@ -4147,15 +4210,51 @@ pub fn archive_all() -> usize {
     n
 }
 
-/// `<session>.jsonl` in the archive, when the projects folder no longer has it.
+/// `<session>.jsonl` in the archive, when the projects folder no longer has it: the most complete
+/// copy when several project folders archived one (a session copied between worktrees).
 pub fn locate_archived(session: &str) -> Option<PathBuf> {
+    archived_copies(session).into_iter().next()
+}
+
+/// Every archived copy of `<session>.jsonl`, plain or gzipped, most complete first: the longest
+/// text, then the newest.
+pub fn archived_copies(session: &str) -> Vec<PathBuf> {
     let name = format!("{}.jsonl", session.strip_suffix(".jsonl").unwrap_or(session));
     let root = launcher::recompact_home().join("archive");
-    fs::read_dir(&root)
-        .ok()?
+    let mut found: Vec<(u64, std::time::SystemTime, PathBuf)> = fs::read_dir(&root)
+        .into_iter()
+        .flatten()
         .flatten()
         .flat_map(|e| [e.path().join(&name), gz_path(&e.path().join(&name))])
-        .find(|p| p.is_file())
+        .filter(|p| p.is_file())
+        .map(|p| (text_len(&p).unwrap_or(0), modified(&p).unwrap_or(std::time::UNIX_EPOCH), p))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    found.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// The record uuids a file holds, cached by path, length and mtime: resolving a source among
+/// several archived copies runs once per summary.
+fn uuids_in(p: &Path) -> std::sync::Arc<HashSet<String>> {
+    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, std::sync::Arc<HashSet<String>>>>> =
+        std::sync::OnceLock::new();
+    let key: Key = (p.to_path_buf(), fs::metadata(p).map(|m| m.len()).unwrap_or(0), modified(p));
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return hit;
+    }
+    let set: HashSet<String> = read_text(p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|r| rec_uuid(&r).map(str::to_string))
+        .collect();
+    let set = std::sync::Arc::new(set);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, set.clone());
+    }
+    set
 }
 
 fn gz_path(p: &Path) -> PathBuf {
@@ -4164,14 +4263,35 @@ fn gz_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Does the original of the archived file `p` still exist? Its project folder is the archive
+/// folder's name under `~/.claude/projects`, or one recorded in the folder's `ARCHIVE_SOURCES`;
+/// the path inside it is the same (`<id>.jsonl`, `<id>/subagents/…`).
+fn original_exists(root: &Path, p: &Path, sources: &mut HashMap<PathBuf, Vec<PathBuf>>) -> bool {
+    let Ok(rel) = p.strip_prefix(root) else { return true };
+    let mut parts = rel.components();
+    let Some(proj) = parts.next().map(|c| c.as_os_str().to_owned()) else { return true };
+    let inner = parts.as_path();
+    if inner.as_os_str().is_empty() {
+        return true;
+    }
+    let mut dirs = sources.entry(root.join(&proj)).or_insert_with_key(|d| archive_sources(d)).clone();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".claude").join("projects").join(&proj));
+    }
+    dirs.iter().any(|d| d.join(inner).exists())
+}
+
 /// Archived files whose original Claude Code has deleted are the archive's only copy and cost
 /// disk (subagent transcripts are most of it): gzip them, about a tenth of the size. Recall reads
-/// `.jsonl.gz` directly. A file still linked from the projects folder costs nothing and stays.
+/// `.jsonl.gz` directly. A file whose original still exists stays plain: a hard link costs
+/// nothing, and a copy (another volume, or an original Claude Code wrote anew) must stay open to
+/// `archive_file` as the original grows. A single link alone does not prove the original gone.
 pub fn compress_orphans(budget: std::time::Duration) -> usize {
     use std::os::unix::fs::MetadataExt;
     let deadline = std::time::Instant::now() + budget;
     let root = launcher::recompact_home().join("archive");
-    let mut stack = vec![root];
+    let mut sources: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut stack = vec![root.clone()];
     let mut n = 0;
     while let Some(dir) = stack.pop() {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -4183,6 +4303,9 @@ pub fn compress_orphans(budget: std::time::Duration) -> usize {
             }
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !m.is_file() || m.nlink() > 1 || name.starts_with('.') || name.ends_with(".gz") {
+                continue;
+            }
+            if original_exists(&root, &p, &mut sources) {
                 continue;
             }
             if std::time::Instant::now() >= deadline {
@@ -4712,7 +4835,7 @@ type RawCache = HashMap<String, Vec<Value>>;
 
 fn raw_records<'a>(cache: &'a mut RawCache, path: &str) -> &'a [Value] {
     cache.entry(path.to_string()).or_insert_with(|| {
-        fs::read_to_string(path)
+        read_text(Path::new(path))
             .map(|s| {
                 s.lines()
                     .filter_map(|l| serde_json::from_str(l.trim()).ok())
@@ -4924,7 +5047,7 @@ pub fn epoch_carried(records: &[Value], members: &[usize], summary: &str) -> Str
     let list = |label: &str, items: &[String], more: usize, out: &mut String, budget: &mut usize| {
         let head = format!("\n⟨carried⟩ {label}: ");
         if items.is_empty() || head.chars().count() + 4 > *budget {
-            return items.len();
+            return items.len() + more;
         }
         let mut shown: Vec<String> = Vec::new();
         let mut used_chars = head.chars().count();
@@ -4938,7 +5061,7 @@ pub fn epoch_carried(records: &[Value], members: &[usize], summary: &str) -> Str
         }
         let rest = items.len() - shown.len() + more;
         if shown.is_empty() {
-            return items.len();
+            return items.len() + more;
         }
         let line = format!(
             "{head}{}{}",
@@ -4950,7 +5073,7 @@ pub fn epoch_carried(records: &[Value], members: &[usize], summary: &str) -> Str
         items.len() - shown.len()
     };
     dropped += list("used later", &used, 0, &mut out, &mut budget);
-    list("files changed", &files, files_more, &mut out, &mut budget);
+    dropped += list("files changed", &files, files_more, &mut out, &mut budget);
     if dropped > 0 {
         out.push_str(&format!(
             "\n⟨carried⟩ {dropped} more carried line(s) of the merged summaries are left out here; recall this summary's id to read them"
@@ -6195,9 +6318,39 @@ pub fn resolve_source(prov: &Value) -> Option<PathBuf> {
     let sid = prov.get("sourceSessionId").and_then(|v| v.as_str()).unwrap_or("");
     match (&path, sid.is_empty()) {
         (Some(p), _) if p.exists() => Some(p.clone()),
-        (_, false) => locate_session(path.as_deref(), sid),
+        (_, false) => locate_session(path.as_deref(), sid).map(|found| copy_holding(found, sid, prov)),
         _ => None,
     }
+}
+
+/// When `found` is one of several archived copies of `sid`, the copy that holds the records the
+/// provenance covers (the most of them; ties keep the most complete copy). A record written in
+/// only one worktree's copy is then found there.
+fn copy_holding(found: PathBuf, sid: &str, prov: &Value) -> PathBuf {
+    let covered: Vec<&str> = prov
+        .get("coveredUuids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|u| u.as_str()).collect())
+        .unwrap_or_default();
+    if covered.is_empty() {
+        return found;
+    }
+    let copies = archived_copies(sid);
+    if copies.len() < 2 || !copies.contains(&found) {
+        return found;
+    }
+    let mut best: Option<(usize, PathBuf)> = None;
+    for c in copies {
+        let held = uuids_in(&c);
+        let n = covered.iter().filter(|u| held.contains(**u)).count();
+        if n == covered.len() {
+            return c;
+        }
+        if best.as_ref().is_none_or(|(b, _)| n > *b) {
+            best = Some((n, c));
+        }
+    }
+    best.map_or(found, |(_, c)| c)
 }
 
 fn synth_sources(records: &[Value]) -> Vec<PathBuf> {
@@ -6961,13 +7114,7 @@ pub fn find_uuid_sessions(dir: &Path, sel: &str) -> (Vec<PathBuf>, Vec<String>) 
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let mut buf = String::new();
-        if fs::File::open(&path)
-            .and_then(|mut f| f.read_to_string(&mut buf))
-            .is_err()
-        {
-            continue;
-        }
+        let Ok(buf) = read_text(&path) else { continue };
         if !buf.contains(sel) {
             continue;
         }
@@ -7017,14 +7164,31 @@ fn find_uuid_anywhere(ctx: &RecallCtx, sel: &str) -> (Vec<PathBuf>, Vec<String>)
     }
     let mut all_found = Vec::new();
     let mut all_distinct: Vec<String> = Vec::new();
-    for d in project_dirs_near(&ctx.dir).into_iter().skip(1) {
-        let (f, ds) = find_uuid_sessions(&d, sel);
-        all_found.extend(f);
-        for u in ds {
-            if !all_distinct.contains(&u) {
-                all_distinct.push(u);
+    let gather = |dirs: Vec<PathBuf>, all_found: &mut Vec<PathBuf>, all_distinct: &mut Vec<String>| {
+        for d in dirs {
+            let (f, ds) = find_uuid_sessions(&d, sel);
+            all_found.extend(f);
+            for u in ds {
+                if !all_distinct.contains(&u) {
+                    all_distinct.push(u);
+                }
             }
         }
+    };
+    gather(project_dirs_near(&ctx.dir).into_iter().skip(1).collect(), &mut all_found, &mut all_distinct);
+    if all_found.is_empty() {
+        // The twin store is named for the project folder the session was in at the switch; the
+        // session may have moved to another folder (a worktree) since.
+        let own = twin_store(&ctx.dir);
+        let mut stores: Vec<PathBuf> = fs::read_dir(launcher::recompact_home().join("twins"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && *p != own)
+            .collect();
+        stores.sort();
+        gather(stores, &mut all_found, &mut all_distinct);
     }
     (all_found, all_distinct)
 }
@@ -7216,10 +7380,7 @@ pub fn lineage_files(start: &Path) -> Vec<PathBuf> {
 /// `forkedFrom`. Only lines naming one of those keys are parsed, so walking a long lineage does
 /// not parse every generation in full (the query loop does that once, afterwards).
 fn load_lineage_links(path: &Path) -> Result<Vec<Value>, String> {
-    let mut buf = String::new();
-    fs::File::open(path)
-        .and_then(|mut f| f.read_to_string(&mut buf))
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let buf = read_text(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(buf
         .lines()
         .filter(|l| {
@@ -7229,8 +7390,52 @@ fn load_lineage_links(path: &Path) -> Result<Vec<Value>, String> {
         .collect())
 }
 
+/// What `history_uuids` keeps of one source transcript: per record in file order, its uuid,
+/// whether it is a compact boundary, and the record itself when it links onward (a summary, or a
+/// preamble naming its source). The rest of the record is never needed.
+struct HistoryFile {
+    rows: Vec<(Option<String>, bool, Option<Value>)>,
+    synths: HashMap<String, usize>,
+    /// Rows before this index are already counted as history.
+    credited: usize,
+}
+
+impl HistoryFile {
+    fn load(path: &Path) -> HistoryFile {
+        let mut rows = Vec::new();
+        let mut synths = HashMap::new();
+        for r in load_jsonl_soft(path).unwrap_or_default() {
+            let boundary = rec_type(&r) == "system"
+                && r.get("subtype").and_then(|v| v.as_str()) == Some("compact_boundary");
+            let uuid = rec_uuid(&r).map(str::to_string);
+            let link = truthy(&r, "recompactSynthetic") || r.get("recompactSource").is_some();
+            if truthy(&r, "recompactSynthetic") {
+                if let Some(u) = &uuid {
+                    synths.insert(u.clone(), rows.len());
+                }
+            }
+            rows.push((uuid, boundary, link.then_some(r)));
+        }
+        HistoryFile { rows, synths, credited: 0 }
+    }
+}
+
+/// The transcript a preamble names as its source.
+fn preamble_source(r: &Value) -> Option<PathBuf> {
+    let src = r.get("recompactSource")?;
+    resolve_source(&json!({"source": src.get("path"), "sourceSessionId": src.get("sessionId")}))
+}
+
 /// Every record uuid in a session's history: the records it holds in any form, plus everything
 /// its summaries replaced, following provenance through every older generation.
+///
+/// A compaction in place (Claude Code's `session.compact`, which recompact's in-place switch
+/// drives) leaves its originals before a compact boundary in the session's own file and writes
+/// every row it keeps again under a new uuid, with no provenance. A later twin of that file
+/// covers only rows after the boundary, so a source file's rows before its last boundary that
+/// some history row follows are history too, and their summaries are walked like any other.
+/// Rows of an earlier stretch of the file that no history row follows are not: a twin cut before
+/// the switch does not take in the turns written after its cut.
 fn history_uuids(start: &[Value]) -> HashSet<String> {
     let mut known: HashSet<String> = start.iter().filter_map(rec_uuid).map(str::to_string).collect();
     let mut frontier: Vec<Value> = start
@@ -7241,36 +7446,73 @@ fn history_uuids(start: &[Value]) -> HashSet<String> {
     // Each summary is expanded once, which bounds the walk however many generations there are;
     // a fixed cap here silently dropped the oldest generations of a long-running session.
     let mut expanded: HashSet<String> = HashSet::new();
-    // Per source file, only its summaries, by uuid: the walk never needs the rest.
-    let mut files: HashMap<PathBuf, HashMap<String, Value>> = HashMap::new();
-    while let Some(syn) = frontier.pop() {
-        let Some(id) = rec_uuid(&syn).map(str::to_string) else { continue };
-        if !expanded.insert(id) {
-            continue;
+    let mut files: HashMap<PathBuf, HistoryFile> = HashMap::new();
+    let mut sources: Vec<PathBuf> = start.iter().filter_map(preamble_source).collect();
+    loop {
+        while let Some(syn) = frontier.pop() {
+            let Some(id) = rec_uuid(&syn).map(str::to_string) else { continue };
+            if !expanded.insert(id) {
+                continue;
+            }
+            let Some(prov) = syn.get("recompactProvenance") else { continue };
+            let covered: Vec<String> = prov
+                .get("coveredUuids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            if let Some(src) = resolve_source(prov) {
+                if !sources.contains(&src) {
+                    sources.push(src.clone());
+                }
+                let f = files.entry(src.clone()).or_insert_with(|| HistoryFile::load(&src));
+                frontier.extend(
+                    covered
+                        .iter()
+                        .filter(|u| !expanded.contains(*u))
+                        .filter_map(|u| f.synths.get(u))
+                        .filter_map(|&i| f.rows[i].2.clone()),
+                );
+            }
+            known.extend(covered);
         }
-        let Some(prov) = syn.get("recompactProvenance") else { continue };
-        let covered: Vec<String> = prov
-            .get("coveredUuids")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        if let Some(src) = resolve_source(prov) {
-            let synths = files.entry(src.clone()).or_insert_with(|| {
-                load_jsonl_soft(&src)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| truthy(r, "recompactSynthetic"))
-                    .filter_map(|r| Some((rec_uuid(&r)?.to_string(), r)))
-                    .collect()
-            });
-            frontier.extend(
-                covered
-                    .iter()
-                    .filter(|u| !expanded.contains(*u))
-                    .filter_map(|u| synths.get(u).cloned()),
-            );
+        let mut grew = false;
+        let mut i = 0;
+        while i < sources.len() {
+            let src = sources[i].clone();
+            i += 1;
+            let f = files.entry(src.clone()).or_insert_with(|| HistoryFile::load(&src));
+            // The last boundary that a history row follows.
+            let mut after_known = false;
+            let mut cut = None;
+            for (j, (uuid, boundary, _)) in f.rows.iter().enumerate().rev() {
+                if *boundary && after_known {
+                    cut = Some(j);
+                    break;
+                }
+                after_known |= uuid.as_ref().is_some_and(|u| known.contains(u));
+            }
+            let Some(cut) = cut.filter(|&c| c > f.credited) else { continue };
+            for (uuid, _, link) in &f.rows[f.credited..cut] {
+                if let Some(u) = uuid {
+                    grew |= known.insert(u.clone());
+                }
+                let Some(r) = link else { continue };
+                if truthy(r, "recompactSynthetic") {
+                    frontier.push(r.clone());
+                    grew = true;
+                }
+                if let Some(p) = preamble_source(r) {
+                    if !sources.contains(&p) {
+                        sources.push(p);
+                        grew = true;
+                    }
+                }
+            }
+            f.credited = cut;
         }
-        known.extend(covered);
+        if !grew && frontier.is_empty() {
+            break;
+        }
     }
     known
 }

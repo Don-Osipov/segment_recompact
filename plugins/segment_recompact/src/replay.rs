@@ -1347,7 +1347,7 @@ pub fn prior_calls(records: &[Value]) -> HashSet<String> {
 /// Freeze a session for the step replay: every line of the raw file before `end_line`, request
 /// records included.
 pub fn freeze_raw(src: &Path, end_line: usize, dest: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+    let text = crate::read_text(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
     let mut out = String::new();
     for (i, line) in text.lines().enumerate() {
         if i >= end_line {
@@ -1361,7 +1361,7 @@ pub fn freeze_raw(src: &Path, end_line: usize, dest: &Path) -> Result<(), String
 
 /// Records of a file by line (a line that does not parse becomes Null, so indexes stay lines).
 pub fn load_lines(path: &Path) -> Vec<Value> {
-    std::fs::read_to_string(path)
+    crate::read_text(path)
         .unwrap_or_default()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or(Value::Null))

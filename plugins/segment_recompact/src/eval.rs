@@ -316,7 +316,7 @@ fn eval_points(args: &[String]) -> i32 {
             if let Some(id) = p["id"].as_str() {
                 excluded_prefixes.insert(id.chars().take(8).collect());
             }
-            let sid = p["source"].as_str().and_then(|s| fs::read_to_string(s).ok()).and_then(|t| {
+            let sid = p["source"].as_str().and_then(|s| crate::read_text(Path::new(s)).ok()).and_then(|t| {
                 t.lines()
                     .take(50)
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -334,7 +334,7 @@ fn eval_points(args: &[String]) -> i32 {
         if points.len() >= limit {
             break;
         }
-        let Ok(raw) = fs::read_to_string(path) else { continue };
+        let Ok(raw) = crate::read_text(path) else { continue };
         if raw.contains("\"recompactPreamble\"") || raw.contains("\"recompactSynthetic\"") {
             continue;
         }
@@ -470,7 +470,7 @@ fn adopt_points(old: &Path, out: &Path, min_steps: usize) -> i32 {
         let cut = p["cut"].as_str().unwrap_or("").to_string();
         let sid = p["source"]
             .as_str()
-            .and_then(|s| fs::read_to_string(s).ok())
+            .and_then(|s| crate::read_text(Path::new(s)).ok())
             .and_then(|t| {
                 t.lines()
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())

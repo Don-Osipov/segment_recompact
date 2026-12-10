@@ -16,7 +16,6 @@
 //! re-reading it. A chain made before the stamp existed is walked once through its sources.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -1855,7 +1854,7 @@ fn preamble_ts(p: &Value) -> Option<i64> {
 
 /// The last preamble line of a session file, parsed alone (a twin's file can be large).
 fn last_preamble_in(path: &Path) -> Option<Value> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::read_text(path).ok()?;
     raw.lines()
         .rev()
         .filter(|l| l.contains("\"recompactPreamble\":true"))

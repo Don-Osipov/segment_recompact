@@ -1136,7 +1136,7 @@ impl Term for Attached<'_> {
 /// Did the session add a prompt, a task notice or a reply after its record `uuid`? Unknown
 /// counts as yes.
 pub fn activity_after(transcript: &Path, uuid: &str) -> bool {
-    let Ok(text) = fs::read_to_string(transcript) else {
+    let Ok(text) = crate::read_text(transcript) else {
         return true;
     };
     for line in text.lines().rev() {
