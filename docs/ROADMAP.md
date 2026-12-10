@@ -350,6 +350,14 @@ inside the running process instead.
 - [x] **Status.** `/recompact status` and `recompact doctor` name the path a session takes and why.
 
 Open:
+- [ ] A mid-turn compaction masks the turn's own bulk results (masks beat summaries on size, so the
+      plan never summarizes them). A model that kept its findings only in those results read them
+      again, the context refilled, and Claude Code stopped compacting as thrashing (scratch run,
+      `autoCompactWindow` 100k, five 21k-token reads reported only at the end). Recall pages a big
+      result (page 1 of 7), so the model re-read instead. Candidates: summarize the current turn's
+      unreported results, or a recall that returns the lines a question needs.
+- [ ] The overflow ("prompt too long") was not reached in a live run; its fast branch is tested
+      offline only.
 - [ ] Push recall in place: the push index belongs to the twin, and the session's own hooks do not
       read it.
 - [ ] Subagent compactions (`agentId`) still go to the engine.
