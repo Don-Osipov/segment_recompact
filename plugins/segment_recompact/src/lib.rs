@@ -537,6 +537,37 @@ pub fn refine_plans(
         }
     }
     apply_tail_budget(records, segs, plans, seg_parts, tail_budget_tokens, epochs);
+    // 3. A part holding only what a summary re-emits verbatim anyway (a message typed mid-turn, a
+    //    tool lookup) is kept as it is: a summary of it says nothing, and the next cycle would
+    //    summarize the re-emitted copy again.
+    for s in 0..segs.len() {
+        if plans[s].kept_verbatim || !plans[s].needs_summary {
+            continue;
+        }
+        for (p, part) in seg_parts[s].iter().enumerate() {
+            if !plans[s].pinned_parts.contains(&p) && carried_only(records, part) {
+                plans[s].pinned_parts.push(p);
+            }
+        }
+        plans[s].pinned_parts.sort_unstable();
+    }
+}
+
+/// A part made only of records every summary re-emits verbatim (mid-turn messages, tool lookups).
+pub fn carried_only(records: &[Value], part: &[usize]) -> bool {
+    let mut loads: HashSet<String> = HashSet::new();
+    let mut any = false;
+    for &i in part {
+        let r = &records[i];
+        if rec_uuid(r).is_none() {
+            continue;
+        }
+        if is_pinned_content(r) || !is_transparent(r, &mut loads) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Enforce the tail budget on the plan. Measured in visible chars at the fixed default ratio, not
@@ -711,6 +742,7 @@ fn is_exchange_of(r: &Value, ids: &HashSet<String>) -> bool {
 fn emit_source(out: &mut Vec<Value>, r: &Value) {
     let mut tmp = Vec::new();
     emit_trimmed(&mut tmp, r, true, false);
+    let sel = recall_sel(r);
     for mut v in tmp {
         let mut cut = false;
         if let Some(blocks) = v.pointer_mut("/message/content").and_then(|c| c.as_array_mut()) {
@@ -719,8 +751,9 @@ fn emit_source(out: &mut Vec<Value>, r: &Value) {
                     continue;
                 }
                 let text = tool_result_text(b);
-                if text.chars().count() > SOURCE_MAX_CHARS {
-                    b["content"] = Value::String(truncate_head_tail(&text, SOURCE_MAX_CHARS, 0.6));
+                let kept = cut_marked(&text, SOURCE_MAX_CHARS, 0.6, "this fetched source", &sel);
+                if kept != text {
+                    b["content"] = Value::String(kept);
                     cut = true;
                 }
             }
@@ -781,25 +814,92 @@ fn tool_ids(r: &Value) -> (Vec<&str>, Vec<&str>) {
     (uses, results)
 }
 
+/// The text of a summary record without its footer line, which differs between copies (it holds
+/// the record's own uuid). Two summaries with the same body say exactly the same thing.
+pub fn synthetic_body(r: &Value) -> Option<&str> {
+    if !truthy(r, "recompactSynthetic") {
+        return None;
+    }
+    let text = r.pointer("/message/content/0/text")?.as_str()?;
+    Some(match text.rfind("\n[recompact summary ") {
+        Some(i) => &text[..i],
+        None => text,
+    })
+}
+
+/// How many unit summaries a summary record stands for: 1 for a unit's own summary, the sum of
+/// its inputs for a consolidated one.
+pub fn synth_weight(r: &Value) -> u64 {
+    r.pointer("/recompactEpoch/weight").and_then(|v| v.as_u64()).unwrap_or(1).max(1)
+}
+
+/// Consolidation tier: a group of `EPOCH_MIN_MERGE` same-tier summaries consolidates into one of
+/// the next tier, so each summary is re-derived about once per tier (log4 of the history), and
+/// the older, higher-tier records of a twin stay byte-identical while the newest tier fills.
+pub fn synth_tier(weight: u64) -> u32 {
+    let (mut t, mut w) = (0u32, weight.max(1));
+    while w >= EPOCH_MIN_MERGE as u64 {
+        w /= EPOCH_MIN_MERGE as u64;
+        t += 1;
+    }
+    t
+}
+
+/// Fewest same-tier summaries a consolidation merges. A lone summary is never rewritten: a
+/// rewrite of one summary saves nothing but its carried lines, and 248 of 248 real rewrites lost
+/// them (error lines visible fell from 93% to 27% in one generation).
+pub const EPOCH_MIN_MERGE: usize = 4;
+
+/// Records every summarized part re-emits verbatim beneath its summary (a message typed mid-turn,
+/// a deferred-tool lookup and its result). Next to earlier summaries they belong with them: as a
+/// part of their own they were summarized again each cycle and emitted again (1,662 duplicate
+/// summaries in 76 real twins, 54 copies of one in a single twin).
+fn is_transparent(r: &Value, loads: &mut HashSet<String>) -> bool {
+    if is_human_queued(r) {
+        return true;
+    }
+    // A task's end notice, which a summary carries so a resume does not report the task stopped.
+    if task_notice_text(r).is_some_and(|t| notice_tasks(t).iter().any(|(_, s)| s.is_some())) {
+        return true;
+    }
+    let calls = tool_load_calls(r);
+    if !calls.is_empty() {
+        loads.extend(calls.into_iter().map(str::to_string));
+        return true;
+    }
+    let (uses, results) = tool_ids(r);
+    rec_type(r) == "user" && uses.is_empty() && !results.is_empty() && results.iter().all(|id| loads.contains(*id))
+}
+
 pub fn split_parts(records: &[Value], seg: &Segment, threshold: usize) -> Vec<Vec<usize>> {
     let pinned = |i: usize| is_pinned_content(&records[i]);
-    let mixed = seg.activity.iter().any(|&i| pinned(i))
-        && seg
-            .activity
-            .iter()
-            .any(|&i| !pinned(i) && rec_uuid(&records[i]).is_some());
-    if !mixed {
+    if !seg.activity.iter().any(|&i| pinned(i)) {
         return split_run(records, &seg.activity, threshold);
     }
-    // A turn holding earlier summaries next to raw records (a final turn the tail budget cut in
-    // an earlier generation, a ledger at the end of a turn): cut at every boundary between the
-    // two, so the summaries stay exactly as they are while the raw remainder stays compactable.
+    // A turn holding earlier summaries (a turn an earlier generation summarized, a final turn the
+    // tail budget cut, a ledger at the end of a turn): cut at every boundary between summaries and
+    // raw records, so the summaries stay exactly as they are while the raw remainder stays
+    // compactable. Records a summary carries (mid-turn messages, tool lookups) stay with the run
+    // they sit in. An exact copy of an earlier summary in the turn is left out: it says nothing
+    // the first copy does not, and its own copy of what it covered is still emitted.
     let mut runs: Vec<Vec<usize>> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut cur_kind: Option<bool> = None;
     let mut pending: HashSet<String> = HashSet::new();
+    let mut loads: HashSet<String> = HashSet::new();
+    let mut bodies: HashSet<&str> = HashSet::new();
     for &i in &seg.activity {
-        let kind = rec_uuid(&records[i]).map(|_| pinned(i));
+        if let Some(body) = synthetic_body(&records[i]) {
+            if !bodies.insert(body) {
+                continue;
+            }
+        }
+        let kind = match rec_uuid(&records[i]) {
+            None => None,
+            Some(_) if pinned(i) => Some(true),
+            Some(_) if is_transparent(&records[i], &mut loads) => None,
+            Some(_) => Some(false),
+        };
         if let (Some(k), Some(ck)) = (kind, cur_kind) {
             if k != ck && pending.is_empty() && !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
@@ -821,10 +921,32 @@ pub fn split_parts(records: &[Value], seg: &Segment, threshold: usize) -> Vec<Ve
     }
     let mut parts = Vec::new();
     for run in runs {
-        if run.iter().any(|&i| pinned(i)) {
-            parts.push(run);
-        } else {
+        if !run.iter().any(|&i| pinned(i)) {
             parts.extend(split_run(records, &run, threshold));
+            continue;
+        }
+        let synthetic_only = run
+            .iter()
+            .all(|&i| !pinned(i) || truthy(&records[i], "recompactSynthetic"));
+        if !synthetic_only {
+            parts.push(run);
+            continue;
+        }
+        // Summaries group by consolidation tier; the records each carries stay in its group.
+        let mut group: Vec<usize> = Vec::new();
+        let mut tier: Option<u32> = None;
+        for i in run {
+            if truthy(&records[i], "recompactSynthetic") {
+                let t = synth_tier(synth_weight(&records[i]));
+                if tier.is_some_and(|x| x != t) && !group.is_empty() {
+                    parts.push(std::mem::take(&mut group));
+                }
+                tier = Some(t);
+            }
+            group.push(i);
+        }
+        if !group.is_empty() {
+            parts.push(group);
         }
     }
     parts
@@ -1045,6 +1167,30 @@ pub fn truncate_head_tail(s: &str, n: usize, head_ratio: f32) -> String {
     format!("{head}\n…[{} chars elided]…\n{tail}", count - n)
 }
 
+/// The 8-char uuid prefix a marker names: `recall` takes it as a selector and returns the verbatim
+/// record, from any generation back.
+pub fn recall_sel(r: &Value) -> String {
+    rec_uuid(r).map(|u| u.get(..8).unwrap_or(u).to_string()).unwrap_or_default()
+}
+
+/// `truncate_head_tail` for text a twin keeps: the cut says what it removed from, how much, and the
+/// id that recalls the whole record. A text that already carries this record's cut is left as it
+/// is, so a twin of a twin does not cut the marker itself.
+pub fn cut_marked(s: &str, n: usize, head_ratio: f32, what: &str, sel: &str) -> String {
+    if sel.is_empty() {
+        return truncate_head_tail(s, n, head_ratio);
+    }
+    let count = s.chars().count();
+    if count <= n || s.contains(&format!("; rehydrate {sel}]…")) {
+        return s.to_string();
+    }
+    let head_n = (n as f32 * head_ratio) as usize;
+    let tail_n = n.saturating_sub(head_n);
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(count - tail_n).collect();
+    format!("{head}\n…[{} chars elided from {what}; rehydrate {sel}]…\n{tail}", count - n)
+}
+
 fn last_prompt_text(records: &[Value]) -> Option<String> {
     // Prefer a trailing `last-prompt` record's stored prompt; else fall back to text.
     records
@@ -1120,6 +1266,8 @@ pub struct UnitPlan {
     pub cost: [usize; 3],
     /// non-empty when a floor limits demotion ("error": never below mask)
     pub floor: &'static str,
+    /// A consolidation of earlier summaries, re-derived from raw: demoted only as a last resort.
+    pub epoch: bool,
 }
 
 pub struct BudgetPlan {
@@ -1322,11 +1470,25 @@ pub fn plan_budget_calibrated(
             .iter()
             .filter(|&&i| truthy(&records[i], "recompactSynthetic"))
             .count();
+        let mut summary = summary;
+        let mut epoch = false;
         if syn > 0 {
-            match epochs.get(&key) {
-                Some(Some(_)) => {
-                    salience = 0.0; // oldest, already-compressed: first to coarsen
+            match (epochs.get(&key), epoch_members(records, part)) {
+                (Some(Some(_)), Some(members)) => {
+                    salience = 0.0;
                     floor = "";
+                    epoch = true;
+                    // A consolidation keeps the merged summaries' carried lines and re-emits the
+                    // records they carry; price both, or a merge that saves nothing looks free.
+                    let carried = epoch_carried(records, &members, "").chars().count();
+                    let kept: Vec<usize> = part
+                        .iter()
+                        .copied()
+                        .filter(|&i| !truthy(&records[i], "recompactSynthetic"))
+                        .collect();
+                    summary = summary_tokens(&key).unwrap_or(unknown_summary)
+                        + calib.tokens(carried)
+                        + tokens_of(&kept);
                 }
                 _ => floor = "pinned",
             }
@@ -1338,17 +1500,22 @@ pub fn plan_budget_calibrated(
             treatment: Treatment::Verbatim,
             cost: [verbatim, mask, summary],
             floor,
+            epoch,
         });
     }
 
     let mut total = fixed + units.iter().map(|u| u.cost[0]).sum::<usize>();
+    // Earlier summaries are rewritten only as a last resort: every raw unit is demoted first, so
+    // a twin's older part stays byte-identical (and prompt-cached) while there is anything else
+    // to shrink, and a summary is re-derived only when the budget cannot be met without it.
+    let mut epoch_phase = false;
     loop {
         if total <= target {
             break;
         }
         let mut best: Option<(usize, Treatment, usize, f32)> = None; // (idx, next, savings, score)
         for (i, u) in units.iter().enumerate() {
-            if u.floor == "pinned" {
+            if u.floor == "pinned" || (u.epoch && !epoch_phase) {
                 continue;
             }
             // The error floor blocks summarization unless the operator lifted it explicitly.
@@ -1373,6 +1540,10 @@ pub fn plan_budget_calibrated(
             }
         }
         let Some((i, next, savings, _)) = best else {
+            if !epoch_phase {
+                epoch_phase = true;
+                continue;
+            }
             break; // floors hold: over target and nothing left to demote
         };
         units[i].treatment = next;
@@ -1783,6 +1954,238 @@ pub fn marker_names(text: &str, head: &str) -> String {
     out
 }
 
+/// The text of a background-task notice: a user record that opens with `<task-notification>`, or
+/// the same text delivered mid-turn as a `queued_command` attachment.
+pub fn task_notice_text(r: &Value) -> Option<&str> {
+    if delivered_kind(r) == Some("task_notification") {
+        return first_text(r);
+    }
+    if attachment_type(r) == Some("queued_command")
+        && r.pointer("/attachment/commandMode").and_then(|v| v.as_str()) == Some("task-notification")
+    {
+        return match r.pointer("/attachment/prompt") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Array(a)) => a.iter().find_map(|b| b.get("text").and_then(|v| v.as_str())),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{name}>"))?;
+    Some(&text[start..start + end])
+}
+
+/// (task id, status) for each task a notice names. A monitor's events carry no status; its end
+/// notice does. One block can name several tasks (Claude Code's own "2 background agents didn't
+/// finish" notice lists each id under one status).
+pub fn notice_tasks(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for block in text.split("<task-notification>").skip(1) {
+        let status = tag(block, "status").map(|s| s.trim().to_string());
+        for part in block.split("<task-id>").skip(1) {
+            if let Some(id) = part.split("</task-id>").next().map(str::trim) {
+                if !id.is_empty() && part.contains("</task-id>") {
+                    out.push((id.to_string(), status.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The records holding each background task's last notice with a status. On resume Claude Code
+/// (2.1.341) reports every task the transcript dispatched as "didn't finish before the previous
+/// session ended" unless a later notice opening `<task-notification>\n<task-id>…` carries a
+/// `<status>` for it; it matches on the task id alone (a notice with only id and status clears
+/// it, for a shell or an agent, as a user record or a queued attachment). These records survive
+/// every treatment, in `task_end_form`; earlier notices of the same task may go.
+pub fn task_end_notices(records: &[Value]) -> HashSet<usize> {
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, r) in records.iter().enumerate() {
+        let Some(text) = task_notice_text(r) else { continue };
+        for (id, status) in notice_tasks(text) {
+            if status.is_some() {
+                last.insert(id, i);
+            }
+        }
+    }
+    last.into_values().collect()
+}
+
+/// Above this, a kept end notice's `<result>` gives way to a marker; a short result (an exit code,
+/// a one-line answer) stays.
+pub const NOTICE_RESULT_KEEP: usize = 300;
+
+/// A task's end notice as a twin keeps it: every header line Claude Code reads (task id, tool-use
+/// id, output file, status, summary) verbatim, the harness's boilerplate `<note>` dropped, and a
+/// long `<result>` replaced by a marker that recalls it. Idempotent: a kept form is kept again
+/// unchanged by the next generation.
+pub fn task_end_form(r: &Value) -> Value {
+    let Some(text) = task_notice_text(r) else { return r.clone() };
+    let sel = recall_sel(r);
+    let out = shorten_notices(text, &sel);
+    let mut m = r.clone();
+    let mut changed = out != text;
+    if rec_type(r) == "attachment" {
+        if r.pointer("/attachment/prompt").is_some_and(|p| p.is_string()) {
+            m["attachment"]["prompt"] = Value::String(out);
+        } else {
+            changed = false;
+        }
+        // An attachment also stores the text it replays on resume, wrapped in a reminder.
+        for key in ["rendered", "renderedInHumanTurn"] {
+            if let Some(items) = m.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for it in items.iter_mut() {
+                    if let Some(s) = it.get("content").and_then(|v| v.as_str()) {
+                        let short = shorten_notices(s, &sel);
+                        if short != s {
+                            it["content"] = Value::String(short);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match m.pointer_mut("/message/content") {
+            Some(Value::Array(blocks)) => {
+                if let Some(b) = blocks.iter_mut().find(|b| b.get("type").and_then(|v| v.as_str()) == Some("text")) {
+                    b["text"] = Value::String(out);
+                }
+            }
+            Some(c) => *c = Value::String(out),
+            None => {}
+        }
+        m["recompactDelivered"] = Value::String("task_notification".into());
+    }
+    if !changed {
+        return r.clone();
+    }
+    m["recompactMasked"] = Value::Bool(true);
+    m
+}
+
+/// Every `<task-notification>` block in `text`, reduced as `task_end_form` describes.
+fn shorten_notices(text: &str, sel: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<task-notification>") {
+        out.push_str(&rest[..start]);
+        let block_end = rest[start..]
+            .find("</task-notification>")
+            .map(|e| start + e + "</task-notification>".len())
+            .unwrap_or(rest.len());
+        let block = &rest[start..block_end];
+        rest = &rest[block_end..];
+        let Some(cut) = ["\n<note>", "\n<result>"].iter().filter_map(|t| block.find(t)).min() else {
+            out.push_str(block);
+            continue;
+        };
+        // The output file is a temp path the resumed session cannot read (its output is recalled
+        // by id instead); Claude Code matches an end notice on its task id and status.
+        let header: Vec<&str> = block[..cut].split('\n').filter(|l| !l.starts_with("<output-file>")).collect();
+        out.push_str(&header.join("\n"));
+        if let Some(result) = tag(block, "result") {
+            let n = result.chars().count();
+            if n <= NOTICE_RESULT_KEEP {
+                out.push_str(&format!("\n<result>{result}</result>"));
+            } else {
+                let head: String = result
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(MASK_PREVIEW_CHARS)
+                    .collect();
+                out.push_str(&format!(
+                    "\n<result>[recompact: elided {n}-char result, begins \"{head}…\"; rehydrate {sel} to recover it]</result>"
+                ));
+            }
+        }
+        if block.ends_with("</task-notification>") {
+            out.push_str("\n</task-notification>");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The marker for a notice that is not its task's last: which task, its status, the first words of
+/// its summary, and the id that recalls the notice verbatim.
+pub fn notice_marker(text: &str, sel: &str) -> String {
+    let what = notice_tasks(text)
+        .first()
+        .map(|(id, status)| {
+            let summary: String = text
+                .split("<task-notification>")
+                .nth(1)
+                .and_then(|b| tag(b, "summary"))
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let short: String = summary.chars().take(MASK_PREVIEW_CHARS).collect();
+            let more = if short.len() < summary.len() { "…" } else { "" };
+            format!(" ({id} {}: \"{short}{more}\")", status.as_deref().unwrap_or("event"))
+        })
+        .unwrap_or_default();
+    if sel.is_empty() {
+        format!("[recompact: task notification elided{what}]")
+    } else {
+        format!("[recompact: task notification elided{what}; rehydrate {sel} to recover it]")
+    }
+}
+
+/// Remove the end notices at `positions` whose tasks the rest of `out` never names. Claude Code
+/// raises the "didn't finish" alarm only for a task whose dispatch it finds in the transcript (in
+/// twin `027e0d49`: 8 tasks lost their end notice and no other record named them; none got an
+/// alarm; each of its 3 alarms named a task some other record still named), so once a summary has replaced the dispatch the end notice is dead weight, and a session
+/// that runs for weeks would otherwise carry one per task it ever started. The notice is still
+/// covered by its summary's provenance.
+fn drop_orphan_ends(out: &mut Vec<Value>, positions: &[usize]) {
+    if positions.is_empty() {
+        return;
+    }
+    let skip: HashSet<usize> = positions.iter().copied().collect();
+    let mut hay = String::new();
+    // Only the conversation itself names a task: a summary, its carried lines or another notice
+    // that mentions the id do not, and counting them kept every end notice of a long session
+    // forever (145 notices, 58k tokens, in a real chain).
+    for (i, r) in out.iter().enumerate() {
+        if skip.contains(&i) || truthy(r, "recompactSynthetic") || task_notice_text(r).is_some() {
+            continue;
+        }
+        for k in ["message", "attachment", "toolUseResult"] {
+            if let Some(v) = r.get(k) {
+                hay.push_str(&v.to_string());
+            }
+        }
+    }
+    let orphan: HashSet<usize> = positions
+        .iter()
+        .copied()
+        .filter(|&i| {
+            task_notice_text(&out[i])
+                .map(notice_tasks)
+                .unwrap_or_default()
+                .iter()
+                .all(|(id, _)| !hay.contains(id.as_str()))
+        })
+        .collect();
+    if orphan.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    out.retain(|_| {
+        i += 1;
+        !orphan.contains(&(i - 1))
+    });
+}
+
 pub fn mask_record(r: &Value) -> Masked {
     let mut m = r.clone();
     let mut changed = false;
@@ -1829,10 +2232,11 @@ pub fn mask_record(r: &Value) -> Masked {
                     let is_error = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                     let chars = text.chars().count();
                     let replacement = if is_error {
-                        if chars <= MASK_ERROR_BUDGET {
+                        let cut = cut_marked(&text, MASK_ERROR_BUDGET, 0.5, "this error output", &sel);
+                        if cut == text {
                             continue; // errors under budget stay verbatim
                         }
-                        truncate_head_tail(&text, MASK_ERROR_BUDGET, 0.5)
+                        cut
                     } else {
                         if chars <= MASK_RESULT_MIN {
                             continue; // short results stay verbatim; a placeholder would not be smaller
@@ -1856,11 +2260,13 @@ pub fn mask_record(r: &Value) -> Masked {
                     }
                 }
                 Some("tool_use") => {
+                    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
                     if let Some(input) = b.get_mut("input").and_then(|i| i.as_object_mut()) {
-                        for (_k, v) in input.iter_mut() {
+                        for (k, v) in input.iter_mut() {
                             if let Some(s) = v.as_str() {
                                 if s.chars().count() > MASK_INPUT_FIELD_MAX {
-                                    *v = Value::String(truncate_head_tail(s, 500, 0.5));
+                                    let what = format!("{name} input `{k}`");
+                                    *v = Value::String(cut_marked(s, 500, 0.5, &what, &sel));
                                     changed = true;
                                 }
                             }
@@ -1889,8 +2295,11 @@ pub fn mask_record(r: &Value) -> Masked {
         let text = first_text(r).unwrap_or("").to_string();
         let chars = text.chars().count();
         let replacement = match kind {
-            "task_notification" => Some("[recompact: task notification elided]".to_string()),
-            "teammate_message" if chars > 4000 => Some(truncate_head_tail(&text, 4000, 0.6)),
+            // A marker this function already wrote stays as it is; a bare one from an older
+            // version gains the id.
+            "task_notification" if text.starts_with("[recompact:") && text.contains("; rehydrate ") => None,
+            "task_notification" => Some(notice_marker(&text, &sel)),
+            "teammate_message" if chars > 4000 => Some(cut_marked(&text, 4000, 0.6, "this teammate message", &sel)),
             _ => None,
         };
         if let Some(newtext) = replacement {
@@ -2408,7 +2817,7 @@ pub fn closing_for_reply(records: &[Value], part: &[usize], reply: &str) -> Opti
     if reply.trim().is_empty() {
         return None;
     }
-    let text = part.iter().rev().find_map(|&i| {
+    let (text, sel) = part.iter().rev().find_map(|&i| {
         let r = &records[i];
         // An earlier summary is not a closing message: carrying it would restore what a
         // consolidation removes.
@@ -2420,10 +2829,11 @@ pub fn closing_for_reply(records: &[Value], part: &[usize], reply: &str) -> Opti
                 .then(|| b.get("text").and_then(|v| v.as_str()))
                 .flatten()
                 .filter(|t| !t.trim().is_empty())
+                .map(|t| (t, recall_sel(r)))
         })
     })?;
     (text.chars().count() >= 120 && (refers_back(reply) || names_listed_items(reply, text)))
-        .then(|| truncate_head_tail(text.trim(), 3000, 0.4))
+        .then(|| cut_marked(text.trim(), 3000, 0.4, "this message", &sel))
 }
 
 /// ACE's "context collapse": a ledger rewritten wholesale sheds items a pass at a time. Warn when
@@ -2791,15 +3201,36 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         } else {
             None
         };
-        let text = format!(
-            "{}{}\n{}",
-            augment_summary(&records, part, &summary, &mentions, &anchor_skip, path_root.as_deref()),
-            closing
-                .map(|c| format!("\n⟨carried⟩ my closing message, verbatim, which the next user turn answers:\n{c}"))
-                .unwrap_or_default(),
-            summary_footer(key, &uuid)
-        );
-        json!({
+        // A consolidation of earlier summaries keeps what they carried; its records are summaries,
+        // which hold no tool errors or file edits of their own to derive lines from.
+        let members = epoch_members(&records, part);
+        let text = match &members {
+            Some(m) => format!(
+                "{}{}\n{}",
+                summary.trim_end(),
+                epoch_carried(&records, m, &summary),
+                summary_footer(key, &uuid)
+            ),
+            None => format!(
+                "{}{}\n{}",
+                augment_summary(&records, part, &summary, &mentions, &anchor_skip, path_root.as_deref()),
+                closing
+                    .map(|c| format!("\n⟨carried⟩ my closing message, verbatim, which the next user turn answers:\n{c}"))
+                    .unwrap_or_default(),
+                summary_footer(key, &uuid)
+            ),
+        };
+        let (index, epoch) = match &members {
+            Some(m) => (
+                merged_index(&records, m),
+                json!({
+                    "weight": m.iter().map(|&i| synth_weight(&records[i])).sum::<u64>(),
+                    "merged": m.len(),
+                }),
+            ),
+            None => (segment_index(&records, part), Value::Null),
+        };
+        let mut rec = json!({
             "parentUuid": Value::Null,            // fixed up in the rechain pass
             "isSidechain": false,
             "userType": "external",
@@ -2817,7 +3248,7 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 "part": key,
                 "coveredUuids": covered
             },
-            "recompactIndex": segment_index(&records, part),
+            "recompactIndex": index,
             "message": {
                 "id": format!("msg_recompact_{}", uuid_v4().replace('-', "")),
                 "role": "assistant",
@@ -2826,7 +3257,11 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 "stop_reason": "end_turn",
                 "content": [{ "type": "text", "text": text }]
             }
-        })
+        });
+        if !epoch.is_null() {
+            rec["recompactEpoch"] = epoch;
+        }
+        rec
     };
 
     // Orientation preamble: the one message every model resumed into this file is guaranteed to
@@ -2900,6 +3335,9 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
             && !(drop_old_ledgers && truthy(&records[i], "recompactLedger"))
             && !is_own_skill_body(&records[i])
     };
+    let task_ends = task_end_notices(&records);
+    // Positions in `out` of end notices kept from summarized units (see `drop_orphan_ends`).
+    let mut summarized_ends: Vec<usize> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
 
     // Head: keep only records that carry a uuid (drop ephemeral scaffolding like queue-operation).
@@ -2978,6 +3416,23 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 Treatment::Summarize
             };
             match treatment {
+                Treatment::Verbatim if pinned && carried_only(&records, part) => {
+                    // Emitted exactly as a summary of its part would carry it.
+                    for &i in part {
+                        if !keep_rec(i) {
+                            continue;
+                        }
+                        if task_ends.contains(&i) {
+                            // Carried beside earlier summaries: kept while anything still names
+                            // the task, like an end notice beneath a summary.
+                            summarized_ends.push(out.len());
+                            out.push(task_end_form(&records[i]));
+                        } else {
+                            let notice = task_notice_text(&records[i]).is_some();
+                            emit_trimmed(&mut out, &records[i], outside, notice);
+                        }
+                    }
+                }
                 Treatment::Verbatim | Treatment::Mask => {
                     for &i in part {
                         if !keep_rec(i) {
@@ -2985,6 +3440,8 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                         }
                         if treatment == Treatment::Mask && is_exchange_of(&records[i], &sources) {
                             emit_source(&mut out, &records[i]);
+                        } else if treatment == Treatment::Mask && task_ends.contains(&i) {
+                            out.push(task_end_form(&records[i]));
                         } else {
                             emit_trimmed(&mut out, &records[i], !pinned, treatment == Treatment::Mask);
                         }
@@ -3000,11 +3457,15 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                     // One synthetic record per part, carrying provenance to the exact raw records
                     // it replaced, so recall can recover the verbatim originals.
                     out.push(make_synthetic(seg, part, key, p == 0, text));
-                    // What the human typed mid-turn is a user turn in all but record type.
+                    // What the human typed mid-turn is a user turn in all but record type. A
+                    // task's end notice stays too: without it a resume reports the task stopped.
                     for &i in part {
                         if is_human_queued(&records[i]) {
                             let r = &records[i];
                             out.push(if outside { elide_images(r) } else { None }.unwrap_or_else(|| r.clone()));
+                        } else if task_ends.contains(&i) && keep_rec(i) {
+                            summarized_ends.push(out.len());
+                            out.push(task_end_form(&records[i]));
                         }
                     }
                     // Deferred tools the part loaded stay loaded: a tool is offered only while a
@@ -3025,10 +3486,39 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
     if let Some(l) = ledger_pending.take() {
         out.push(l); // keep >= segment count: the ledger still lands, at the end
     }
+    drop_orphan_ends(&mut out, &summarized_ends);
     // The preamble closes the file. It follows a completed turn (or the head, on a segment-less
     // file), so it never lands between a tool_use and its tool_result.
     out.push(preamble);
 
+    // An exact copy of an earlier summary in the same turn adds nothing, and neither does a summary
+    // of records the twin still shows verbatim: older generations summarized re-emitted records
+    // (a message typed mid-turn, a tool lookup) again each cycle, 54 copies of one in a real twin.
+    {
+        let shown: HashSet<String> = out
+            .iter()
+            .filter(|r| !truthy(r, "recompactSynthetic"))
+            .filter_map(rec_uuid)
+            .map(str::to_string)
+            .collect();
+        let mut seen: HashSet<String> = HashSet::new();
+        out.retain(|r| {
+            if is_genuine_user(r) {
+                seen.clear();
+                return true;
+            }
+            let Some(body) = synthetic_body(r) else { return true };
+            let covered = r
+                .pointer("/recompactProvenance/coveredUuids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|u| u.as_str()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if !covered.is_empty() && covered.iter().all(|u| shown.contains(*u)) {
+                return false;
+            }
+            seen.insert(body.to_string())
+        });
+    }
     // Summaries inherited from older generations carry older footers (or none); bring every one
     // to the current selector form. Idempotent, and the summary prose itself is never rewritten.
     for r in out.iter_mut() {
@@ -3201,6 +3691,16 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
             compress_orphans(std::time::Duration::from_secs(2));
         }
     }
+    // The helpers' records live under the source's session id; the twin needs them under its own.
+    if let (Some(src_dir), Some(parent), Some(twin_dir)) = (
+        src.parent(),
+        src.file_stem().and_then(|s| s.to_str()),
+        out_path.parent(),
+    ) {
+        let src_dir = if src_dir.as_os_str().is_empty() { Path::new(".") } else { src_dir };
+        let twin_dir = if twin_dir.as_os_str().is_empty() { Path::new(".") } else { twin_dir };
+        link_helpers(src_dir, parent, twin_dir, &new_session);
+    }
     Ok(Some((new_session, out_path)))
 }
 
@@ -3260,6 +3760,23 @@ fn lineage_load(dir: &Path) -> Map<String, Value> {
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default()
+}
+
+/// Every project dir's lineage sidecar under `root`, merged (the newest entry wins for a child
+/// named twice). A session moves between project dirs (a worktree has its own), and each twin is
+/// recorded beside the file it was cut from at the time, so one chain can span several sidecars.
+fn lineage_load_all(root: &Path) -> Map<String, Value> {
+    let at = |v: &Value| v.get("at").and_then(|a| a.as_u64()).unwrap_or(0);
+    let mut all = Map::new();
+    let Ok(entries) = fs::read_dir(root) else { return all };
+    for e in entries.flatten() {
+        for (k, v) in lineage_load(&e.path()) {
+            if all.get(&k).is_none_or(|old| at(old) < at(&v)) {
+                all.insert(k, v);
+            }
+        }
+    }
+    all
 }
 
 fn now_secs() -> u64 {
@@ -3381,6 +3898,122 @@ pub fn archive_lineage_dir(dir: &Path) -> usize {
     n
 }
 
+// ---------------------------------------------------------------------------- helper records
+//
+// Claude Code keeps each helper (Agent tool) record under the session that started it:
+// `<dir>/<session>/subagents/agent-<id>.jsonl` and `agent-<id>.meta.json` (the meta file holds
+// `worktreePath` for an isolated helper). A twin is a new session id, so without these files a
+// resumed twin cannot message a helper started before the switch ("No transcript found", "its
+// worktree is not recorded"). The twin's folder gets a hard link to each, from the parent and
+// from every older generation (a helper can outlive several switches); the newest generation's
+// file wins. A hard link shares the inode, so a helper's later writes show in both folders.
+
+/// Session ids whose helper folders a twin inherits, newest first: `parent`, then its ancestors
+/// in the lineage registry of `dir`.
+fn helper_chain(dir: &Path, parent: &str) -> Vec<String> {
+    let m = lineage_load(dir);
+    let mut chain = vec![parent.to_string()];
+    while let Some(up) = m
+        .get(chain.last().unwrap())
+        .and_then(|v| v.get("parent"))
+        .and_then(|p| p.as_str())
+    {
+        if chain.iter().any(|c| c == up) || chain.len() > 1000 {
+            break;
+        }
+        chain.push(up.to_string());
+    }
+    chain
+}
+
+/// The helper folders of one session: in the project folder, then in recompact's archive (where
+/// they survive Claude Code's cleanup of an old generation).
+fn helper_folders(dir: &Path, session: &str) -> Vec<PathBuf> {
+    let mut out = vec![dir.join(session).join("subagents")];
+    if let Some(proj) = dir.file_name() {
+        out.push(launcher::recompact_home().join("archive").join(proj).join(session).join("subagents"));
+    }
+    out
+}
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Link the helper records of `parent` (in `src_dir`) and its ancestors into `twin`'s folder in
+/// `twin_dir`. Idempotent: run when the twin is built and again right before the switch, so a
+/// helper started in between is linked too. A file the twin's folder already holds is replaced
+/// only by a longer one that is not older (never by a shorter one, and never over the twin's own
+/// newer record). Returns the files linked.
+pub fn link_helpers(src_dir: &Path, parent: &str, twin_dir: &Path, twin: &str) -> usize {
+    if parent.is_empty() || twin.is_empty() || parent == twin {
+        return 0;
+    }
+    let dst = twin_dir.join(twin).join("subagents");
+    let mut seen: HashSet<std::ffi::OsString> = HashSet::new();
+    let mut n = 0;
+    for session in helper_chain(src_dir, parent) {
+        if session == twin {
+            continue;
+        }
+        for folder in helper_folders(src_dir, &session) {
+            if folder == dst {
+                continue;
+            }
+            for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let p = e.path();
+                if !p.is_file() || !seen.insert(e.file_name()) {
+                    continue;
+                }
+                let to = dst.join(e.file_name());
+                if let (Some(have), Some(src)) = (modified(&to), modified(&p)) {
+                    if have > src {
+                        continue;
+                    }
+                }
+                n += archive_file(&p, &to) as usize;
+            }
+        }
+    }
+    n
+}
+
+/// `link_helpers` for a twin recorded in the lineage registry of `dir`.
+pub fn link_twin_helpers(dir: &Path, twin: &str) -> usize {
+    let parent = lineage_load(dir)
+        .get(twin)
+        .and_then(|v| v.get("parent"))
+        .and_then(|p| p.as_str())
+        .map(String::from);
+    parent.map_or(0, |p| link_helpers(dir, &p, dir, twin))
+}
+
+/// Undo `link_helpers` for a twin that is dropped before anyone used it: remove each file in its
+/// helper folder that is a link to (or a same-length copy of) an ancestor's file, then the
+/// folders if they are empty. Nothing else is removed.
+fn unlink_twin_helpers(dir: &Path, parent: &str, twin: &str) {
+    let dst = dir.join(twin).join("subagents");
+    let Ok(entries) = fs::read_dir(&dst) else { return };
+    let folders: Vec<PathBuf> = helper_chain(dir, parent)
+        .iter()
+        .filter(|s| s.as_str() != twin)
+        .flat_map(|s| helper_folders(dir, s))
+        .collect();
+    for e in entries.flatten() {
+        let p = e.path();
+        let len = fs::metadata(&p).map(|m| m.len()).ok();
+        let held = folders.iter().any(|f| {
+            let q = f.join(e.file_name());
+            same_file(&p, &q) || (q.is_file() && fs::metadata(&q).map(|m| m.len()).ok() == len)
+        });
+        if p.is_file() && held {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let _ = fs::remove_dir(&dst);
+    let _ = fs::remove_dir(dir.join(twin));
+}
+
 /// Archive the originals behind every twin under `~/.claude/projects`.
 pub fn archive_all() -> usize {
     let Some(home) = std::env::var_os("HOME") else { return 0 };
@@ -3461,6 +4094,9 @@ pub fn compress_orphans(budget: std::time::Duration) -> usize {
 /// resolution can never route to a session that no longer exists.
 pub fn lineage_remove(dir: &Path, child: &str) {
     let mut m = lineage_load(dir);
+    if let Some(parent) = m.get(child).and_then(|v| v.get("parent")).and_then(|p| p.as_str()) {
+        unlink_twin_helpers(dir, parent, child);
+    }
     if m.remove(child).is_some() {
         let _ = fs::write(
             lineage_path_for(dir),
@@ -4047,6 +4683,201 @@ fn epoch_lines(
     true
 }
 
+/// The summary records of a part made only of this tool's summaries and the records they carry
+/// (mid-turn messages, tool lookups), oldest first; None for any other part.
+pub fn epoch_members(records: &[Value], part: &[usize]) -> Option<Vec<usize>> {
+    let mut loads: HashSet<String> = HashSet::new();
+    let mut members = Vec::new();
+    for &i in part {
+        let r = &records[i];
+        if truthy(r, "recompactSynthetic") {
+            members.push(i);
+        } else if rec_uuid(r).is_some() && !is_transparent(r, &mut loads) {
+            return None;
+        }
+    }
+    (!members.is_empty()).then_some(members)
+}
+
+/// The mechanical lines beneath one summary, read back from its text (the only form older
+/// summaries have them in).
+#[derive(Default)]
+struct Carried {
+    errors: Vec<String>,
+    used: Vec<String>,
+    files: Vec<String>,
+    files_more: usize,
+    closing: Option<String>,
+}
+
+fn backticked(s: &str) -> Vec<String> {
+    s.split('`').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+fn parse_carried(text: &str) -> Carried {
+    let mut c = Carried::default();
+    let mut closing: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if let Some(lines) = closing.as_mut() {
+            if line.starts_with("[recompact summary ") {
+                break;
+            }
+            lines.push(line);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("⟨carried⟩ ") else { continue };
+        if rest.starts_with("my closing message") {
+            closing = Some(Vec::new());
+        } else if rest.starts_with("error from ") {
+            c.errors.push(line.to_string());
+        } else if let Some(ids) = rest.strip_prefix("used later: ") {
+            c.used.extend(backticked(ids));
+        } else if let Some(files) = rest.strip_prefix("files changed: ") {
+            c.files.extend(backticked(files));
+            if let Some(n) = files.rsplit(", +").next().and_then(|t| t.strip_suffix(" more")) {
+                c.files_more += n.parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    c.closing = closing.map(|l| l.join("\n").trim_end().to_string()).filter(|s| !s.is_empty());
+    c
+}
+
+/// Characters a consolidated summary keeps of the lines carried beneath the summaries it merges
+/// (its own closing message aside).
+pub const CARRIED_UNION_CHARS: usize = 4000;
+
+/// The carried lines of every summary a consolidation merges, deduplicated, in priority order
+/// (errors, then identifiers later turns use, then changed files) within `CARRIED_UNION_CHARS`,
+/// plus the closing message of the last one when it carries one. A rewrite from raw keeps no
+/// mechanical lines of its own (its records are summaries, which hold no tool errors), so these
+/// are the only carriers of the exact error text and names once the summaries are gone.
+pub fn epoch_carried(records: &[Value], members: &[usize], summary: &str) -> String {
+    let mut errors: Vec<String> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut files_more = 0usize;
+    let mut closing = None;
+    for (n, &i) in members.iter().enumerate() {
+        let text = records[i].pointer("/message/content/0/text").and_then(|v| v.as_str()).unwrap_or("");
+        let c = parse_carried(text);
+        for e in c.errors {
+            let probe: String = e
+                .splitn(2, ": ")
+                .nth(1)
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            if !errors.contains(&e) && !(probe.trim().len() >= 8 && summary.contains(probe.trim())) {
+                errors.push(e);
+            }
+        }
+        for id in c.used {
+            if !used.contains(&id) && !summary.contains(id.as_str()) {
+                used.push(id);
+            }
+        }
+        for f in c.files {
+            let base = f.rsplit('/').next().unwrap_or(&f).to_string();
+            if !files.contains(&f) && !summary.contains(base.as_str()) {
+                files.push(f);
+            }
+        }
+        files_more += c.files_more;
+        if n + 1 == members.len() {
+            closing = c.closing;
+        }
+    }
+    let mut out = String::new();
+    let mut budget = CARRIED_UNION_CHARS;
+    let mut dropped = 0usize;
+    for e in &errors {
+        let cost = e.chars().count() + 1;
+        if cost <= budget {
+            out.push('\n');
+            out.push_str(e);
+            budget -= cost;
+        } else {
+            dropped += 1;
+        }
+    }
+    let list = |label: &str, items: &[String], more: usize, out: &mut String, budget: &mut usize| {
+        let head = format!("\n⟨carried⟩ {label}: ");
+        if items.is_empty() || head.chars().count() + 4 > *budget {
+            return items.len();
+        }
+        let mut shown: Vec<String> = Vec::new();
+        let mut used_chars = head.chars().count();
+        for it in items {
+            let c = it.chars().count() + 4;
+            if used_chars + c + 12 > *budget {
+                break;
+            }
+            used_chars += c;
+            shown.push(format!("`{it}`"));
+        }
+        let rest = items.len() - shown.len() + more;
+        if shown.is_empty() {
+            return items.len();
+        }
+        let line = format!(
+            "{head}{}{}",
+            shown.join(", "),
+            if rest > 0 { format!(", +{rest} more") } else { String::new() }
+        );
+        *budget = budget.saturating_sub(line.chars().count());
+        out.push_str(&line);
+        items.len() - shown.len()
+    };
+    dropped += list("used later", &used, 0, &mut out, &mut budget);
+    list("files changed", &files, files_more, &mut out, &mut budget);
+    if dropped > 0 {
+        out.push_str(&format!(
+            "\n⟨carried⟩ {dropped} more carried line(s) of the merged summaries are left out here; recall this summary's id to read them"
+        ));
+    }
+    if let Some(c) = closing {
+        out.push_str(&format!("\n⟨carried⟩ my closing message, verbatim, which the next user turn answers:\n{c}"));
+    }
+    out
+}
+
+/// The derived index of a consolidated summary: the union of the indexes of the summaries it
+/// merges.
+fn merged_index(records: &[Value], members: &[usize]) -> Value {
+    let mut files: Map<String, Value> = Map::new();
+    let mut commands: Vec<Value> = Vec::new();
+    let mut tools: Map<String, Value> = Map::new();
+    let mut errors = 0u64;
+    for &i in members {
+        let idx = &records[i]["recompactIndex"];
+        for (p, roles) in idx["files"].as_object().into_iter().flatten() {
+            let slot = files.entry(p.clone()).or_insert_with(|| json!([]));
+            for role in roles.as_array().into_iter().flatten() {
+                if let Some(a) = slot.as_array_mut() {
+                    if !a.contains(role) {
+                        a.push(role.clone());
+                    }
+                }
+            }
+        }
+        commands.extend(idx["commands"].as_array().into_iter().flatten().cloned());
+        for (t, n) in idx["tool_counts"].as_object().into_iter().flatten() {
+            let cur = tools.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
+            tools.insert(t.clone(), json!(cur + n.as_u64().unwrap_or(0)));
+        }
+        errors += idx["error_count"].as_u64().unwrap_or(0);
+    }
+    let skip = commands.len().saturating_sub(50);
+    json!({
+        "files": files,
+        "commands": commands.into_iter().skip(skip).collect::<Vec<_>>(),
+        "tool_counts": tools,
+        "error_count": errors,
+    })
+}
+
 /// For every unit part (outside what the plan keeps whole) made entirely of this tool's own summaries: key → Some(digest built
 /// from the raw records their provenance covers), or None when any provenance hop is
 /// unresolvable (that part then stays verbatim via the planner's pin floor). Deterministic on
@@ -4066,12 +4897,15 @@ pub fn epoch_digests(
             continue;
         }
         for (p, part) in parts.iter().enumerate() {
-            if plans[s].pinned_parts.contains(&p)
-                || part.is_empty()
-                || !part
-                    .iter()
-                    .all(|&i| truthy(&records[i], "recompactSynthetic"))
-            {
+            if plans[s].pinned_parts.contains(&p) {
+                continue;
+            }
+            let Some(members) = epoch_members(records, part) else {
+                continue;
+            };
+            // Fewer than a full group of one tier: the summaries stay exactly as they are.
+            if members.len() < EPOCH_MIN_MERGE {
+                out.insert(seg_keys[s][p].clone(), None);
                 continue;
             }
             let mut lines = vec![
@@ -4084,9 +4918,20 @@ pub fn epoch_digests(
                 ),
                 (LINE_KEEP, "EARLIER, ALREADY-SUMMARIZED WORK — below is the RAW activity it covered. Write ONE consolidated recap of the whole span.".to_string()),
             ];
-            let ok = part
-                .iter()
-                .all(|&i| epoch_lines(&mut cache, &records[i], 0, &mut lines));
+            let mut ok = true;
+            for &i in part {
+                if truthy(&records[i], "recompactSynthetic") {
+                    ok &= epoch_lines(&mut cache, &records[i], 0, &mut lines);
+                } else if is_human_queued(&records[i]) {
+                    lines.push((
+                        LINE_PROSE,
+                        format!("USER (typed mid-turn): {}", truncate(&human_queued_text(&records[i]), 400)),
+                    ));
+                }
+                if !ok {
+                    break;
+                }
+            }
             if let Some(last) = lines.iter().rposition(|(_, l)| l.starts_with("ASSISTANT: ")) {
                 lines[last].0 = LINE_KEEP;
             }
@@ -5187,7 +6032,6 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
             return Some(h.to_path_buf());
         }
     }
-    let name = format!("{}.jsonl", session.strip_suffix(".jsonl").unwrap_or(session));
     let root = hint
         .and_then(|h| h.parent())
         .and_then(|d| d.parent())
@@ -5198,8 +6042,14 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
                 .ok()
                 .map(|h| PathBuf::from(h).join(".claude/projects"))
         })?;
+    newest_session_file(&root, session).or_else(|| locate_archived(session))
+}
+
+/// The newest `<session>.jsonl` in any project dir under `root`.
+pub fn newest_session_file(root: &Path, session: &str) -> Option<PathBuf> {
+    let name = format!("{}.jsonl", session.strip_suffix(".jsonl").unwrap_or(session));
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for e in fs::read_dir(&root).ok()?.flatten() {
+    for e in fs::read_dir(root).ok()?.flatten() {
         let p = e.path().join(&name);
         if let Ok(t) = fs::metadata(&p).and_then(|m| m.modified()) {
             if best.as_ref().is_none_or(|(bt, _)| t > *bt) {
@@ -5207,7 +6057,7 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
             }
         }
     }
-    best.map(|(_, p)| p).or_else(|| locate_archived(session))
+    best.map(|(_, p)| p)
 }
 
 /// The raw transcript a synthetic summary points at, surviving relocation: the recorded path, or
@@ -5789,25 +6639,141 @@ impl RecallCtx {
     /// bound id names the session before the switch, whose removed content is nothing: 51 of 158
     /// real queries searched "0 records". The bound session's newest live compacted descendant is
     /// the session the agent is in.
+    ///
+    /// The dir is re-derived on every call too. The server starts in the project dir of the cwd
+    /// it was launched from, and the session can then move to another one (entering a worktree
+    /// moves its transcript), where its twin and the sidecar entry naming it are written. A server
+    /// still bound to the first dir searched the untouched parent: "0 record(s)".
     pub fn live(&self) -> RecallCtx {
-        // Most sessions were never compacted: skip the branch scan (it reads every transcript's
-        // head) unless the sidecar names this session as a parent.
-        let compacted = |s: &str| {
-            lineage_load(&self.dir)
-                .values()
-                .any(|v| v.get("parent").and_then(|p| p.as_str()) == Some(s))
+        let Some(s) = self.session.as_deref() else {
+            return RecallCtx { dir: self.dir.clone(), session: None };
         };
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let Some(file) = live_session_file(root, s) else {
+            return RecallCtx { dir: self.dir.clone(), session: Some(s.to_string()) };
+        };
+        let sidecars = lineage_load_all(root);
+        let id = stem_of(&file);
+        // Most sessions were never compacted: skip the walk (its branch scan reads every
+        // transcript's head) unless a sidecar names this session as a parent.
+        let compacted = sidecars
+            .values()
+            .any(|v| v.get("parent").and_then(|p| p.as_str()) == Some(id.as_str()));
+        let head = if compacted { lineage_head_anywhere(root, file, &sidecars) } else { file };
         RecallCtx {
-            dir: self.dir.clone(),
-            session: self.session.as_deref().map(|s| {
-                if compacted(s) {
-                    lineage_latest(&self.dir, s)
-                } else {
-                    s.to_string()
-                }
-            }),
+            dir: head.parent().map(Path::to_path_buf).unwrap_or_else(|| self.dir.clone()),
+            session: Some(stem_of(&head)),
         }
     }
+}
+
+/// The transcript the session `id` is written to now, in any project dir under `root`: the newest
+/// `<id>.jsonl`, else the transcript whose records carry `"session_id": id`. A background session
+/// writes a transcript named for another id and stamps its own id on every record it adds; its
+/// tools get the stamped id, which names no file (11e5a79b, "no session \"fe2d7c57-…\"").
+pub fn live_session_file(root: &Path, id: &str) -> Option<PathBuf> {
+    if let Some(p) = newest_session_file(root, id) {
+        return Some(p);
+    }
+    if id.len() < 8 {
+        return None;
+    }
+    // The session being served wrote its last records moments ago, so its transcript is among
+    // the newest few under the root; read only their tails.
+    let mut recent: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for d in fs::read_dir(root).ok()?.flatten() {
+        let Ok(files) = fs::read_dir(d.path()) else { continue };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if let Ok(t) = f.metadata().and_then(|m| m.modified()) {
+                recent.push((t, p));
+            }
+        }
+    }
+    recent.sort_by(|a, b| b.0.cmp(&a.0));
+    const TAIL: u64 = 1 << 20;
+    for (_, p) in recent.into_iter().take(128) {
+        let Ok(mut f) = fs::File::open(&p) else { continue };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > TAIL {
+            use std::io::Seek;
+            if f.seek(std::io::SeekFrom::Start(len - TAIL)).is_err() {
+                continue;
+            }
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let tail = String::from_utf8_lossy(&buf);
+        if !tail.contains(id) {
+            continue;
+        }
+        let stamped = tail.lines().filter(|l| l.contains(id)).any(|l| {
+            serde_json::from_str::<Value>(l)
+                .ok()
+                .is_some_and(|v| v.get("session_id").and_then(|s| s.as_str()) == Some(id))
+        });
+        if stamped {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// `lineage_latest` across project dirs: from `start`, follow the freshest twin (from every
+/// sidecar under `root`) or `/branch` copy until none is fresher. Same freshness rule as
+/// `lineage_latest`; files are found wherever they are now.
+fn lineage_head_anywhere(root: &Path, start: PathBuf, sidecars: &Map<String, Value>) -> PathBuf {
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let locate = |k: &str, v: &Value| -> Option<PathBuf> {
+        v.get("output")
+            .and_then(|o| o.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file() && stem_of(p) == k)
+            .or_else(|| newest_session_file(root, k))
+    };
+    let mut forks: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut cur = start;
+    while visited.insert(stem_of(&cur)) {
+        let id = stem_of(&cur);
+        let cur_mtime = mtime(&cur);
+        let fresh = |p: &Path| match (mtime(p), cur_mtime) {
+            (Some(child), Some(parent)) => child >= parent,
+            (child, _) => child.is_some(),
+        };
+        let twin = sidecars
+            .iter()
+            .filter(|(_, v)| v.get("parent").and_then(|p| p.as_str()) == Some(id.as_str()))
+            .filter_map(|(k, v)| {
+                let p = locate(k, v).filter(|p| fresh(p))?;
+                Some((v.get("at").and_then(|a| a.as_u64()).unwrap_or(0), p))
+            })
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, p)| p);
+        let dir = cur.parent().map(Path::to_path_buf).unwrap_or_default();
+        let branch = forks
+            .entry(dir.clone())
+            .or_insert_with(|| fork_parents(&dir))
+            .iter()
+            .filter(|(_, p)| **p == id)
+            .map(|(k, _)| dir.join(format!("{k}.jsonl")))
+            .filter(|p| fresh(p))
+            .max_by_key(|p| mtime(p));
+        let next = match (twin, branch) {
+            (Some(t), Some(b)) => Some(if mtime(&b) > mtime(&t) { b } else { t }),
+            (t, b) => t.or(b),
+        };
+        match next {
+            Some(n) if stem_of(&n) != id => cur = n,
+            _ => break,
+        }
+    }
+    cur
 }
 
 impl From<&Path> for RecallCtx {
@@ -6058,18 +7024,34 @@ fn stem_of(p: &Path) -> String {
 /// Every transcript the session descends from: synthetic provenance, the preamble's recorded
 /// source (mask-only twins have no summaries to point home), the lineage sidecar, and the
 /// session a `/branch` or `--fork-session` copy was forked from. Nearest first.
+///
+/// No length cap: a session that runs for weeks passes 48 generations, and its oldest originals
+/// must stay searchable. Each session id is visited once, which also ends a cycle. The parent may
+/// sit in another project dir than its twin, so the sidecars of every dir under the start's root
+/// are read, not only the twin's own.
 pub fn lineage_files(start: &Path) -> Vec<PathBuf> {
+    let root_sidecars = start
+        .parent()
+        .and_then(Path::parent)
+        .map(lineage_load_all)
+        .unwrap_or_default();
+    let mut dir_sidecars: HashMap<PathBuf, Map<String, Value>> = HashMap::new();
     let mut order: Vec<PathBuf> = vec![start.to_path_buf()];
+    let mut queued: HashSet<String> = HashSet::from([stem_of(start)]);
     let mut i = 0;
-    while i < order.len() && order.len() < 64 {
+    while i < order.len() {
         let cur = order[i].clone();
         i += 1;
-        let Ok(records) = load_jsonl_soft(&cur) else { continue };
+        let Ok(records) = load_lineage_links(&cur) else { continue };
         let mut next = synth_sources(&records);
         if let Some(dir) = cur.parent() {
             let id = stem_of(&cur);
-            if let Some(parent) = lineage_load(dir)
+            let own = dir_sidecars
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| lineage_load(dir));
+            if let Some(parent) = own
                 .get(&id)
+                .or_else(|| root_sidecars.get(&id))
                 .and_then(|v| v.get("parent"))
                 .and_then(|v| v.as_str())
             {
@@ -6089,12 +7071,29 @@ pub fn lineage_files(start: &Path) -> Vec<PathBuf> {
             }
         }
         for p in next {
-            if !order.contains(&p) {
+            if queued.insert(stem_of(&p)) {
                 order.push(p);
             }
         }
     }
     order
+}
+
+/// The records of a transcript that can link it to another: provenance, the preamble's source and
+/// `forkedFrom`. Only lines naming one of those keys are parsed, so walking a long lineage does
+/// not parse every generation in full (the query loop does that once, afterwards).
+fn load_lineage_links(path: &Path) -> Result<Vec<Value>, String> {
+    let mut buf = String::new();
+    fs::File::open(path)
+        .and_then(|mut f| f.read_to_string(&mut buf))
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(buf
+        .lines()
+        .filter(|l| {
+            l.contains("\"recompactProvenance\"") || l.contains("\"recompactSource\"") || l.contains("\"forkedFrom\"")
+        })
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect())
 }
 
 /// Every record uuid in a session's history: the records it holds in any form, plus everything
@@ -6106,27 +7105,36 @@ fn history_uuids(start: &[Value]) -> HashSet<String> {
         .filter(|r| truthy(r, "recompactSynthetic"))
         .cloned()
         .collect();
+    // Each summary is expanded once, which bounds the walk however many generations there are;
+    // a fixed cap here silently dropped the oldest generations of a long-running session.
     let mut expanded: HashSet<String> = HashSet::new();
-    let mut files: HashMap<PathBuf, Vec<Value>> = HashMap::new();
+    // Per source file, only its summaries, by uuid: the walk never needs the rest.
+    let mut files: HashMap<PathBuf, HashMap<String, Value>> = HashMap::new();
     while let Some(syn) = frontier.pop() {
         let Some(id) = rec_uuid(&syn).map(str::to_string) else { continue };
-        if !expanded.insert(id) || expanded.len() > 50_000 {
+        if !expanded.insert(id) {
             continue;
         }
         let Some(prov) = syn.get("recompactProvenance") else { continue };
-        let covered: HashSet<String> = prov
+        let covered: Vec<String> = prov
             .get("coveredUuids")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
         if let Some(src) = resolve_source(prov) {
-            let recs = files
-                .entry(src.clone())
-                .or_insert_with(|| load_jsonl_soft(&src).unwrap_or_default());
+            let synths = files.entry(src.clone()).or_insert_with(|| {
+                load_jsonl_soft(&src)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| truthy(r, "recompactSynthetic"))
+                    .filter_map(|r| Some((rec_uuid(&r)?.to_string(), r)))
+                    .collect()
+            });
             frontier.extend(
-                recs.iter()
-                    .filter(|r| truthy(r, "recompactSynthetic") && rec_uuid(r).is_some_and(|u| covered.contains(u)))
-                    .cloned(),
+                covered
+                    .iter()
+                    .filter(|u| !expanded.contains(*u))
+                    .filter_map(|u| synths.get(u).cloned()),
             );
         }
         known.extend(covered);

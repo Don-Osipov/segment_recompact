@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 use crate::term::{InputBox, Proxy};
 use crate::{
     calibrate_lineage, continue_session, has_active_goal, lineage_latest, lineage_remove,
-    load_jsonl, locate_session, parse_opts, prompt_tokens, rec_type, resume_command, resume_flags,
+    link_twin_helpers, load_jsonl, locate_session, parse_opts, prompt_tokens, rec_type, resume_command, resume_flags,
     select_active, short_id, summarize_for_plan, truthy, ContinueOpts, SummarizeCfg, CANCEL,
     DEFAULT_THRESHOLD,
 };
@@ -1354,6 +1354,25 @@ fn carry_items(carry: &Value) -> Vec<String> {
     items
 }
 
+/// The opening of the restore prompt (`restore_prompt`).
+pub const RESTORE_PROMPT_OPENING: &str =
+    "Recompact compacted this session and restarted Claude, which stopped: ";
+
+/// The default prompt typed into a resumed session that was mid-task (`--kick` replaces it).
+pub const KICK_PROMPT: &str = "Continue the work from where you left off: the session was \
+compacted at a checkpoint, and your last message says what was done and what is next.";
+
+/// The prompt typed when the session has an active `/goal`.
+pub const GOAL_KICK_PROMPT: &str = "continue";
+
+/// Is this user turn a prompt that recompact typed into claude, not the person's words? Claude
+/// Code stores a typed prompt as an ordinary user turn, so the turn itself cannot tell; the
+/// prompts above are the only texts recompact types, and this is the one place that knows them.
+pub fn is_recompact_prompt(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with(RESTORE_PROMPT_OPENING.trim_end()) || t == KICK_PROMPT || t == GOAL_KICK_PROMPT
+}
+
 /// The prompt a resumed session gets when compaction stopped background work.
 pub fn restore_prompt(carry: &Value, then_continue: bool) -> Option<String> {
     let items = carry_items(carry);
@@ -1361,7 +1380,7 @@ pub fn restore_prompt(carry: &Value, then_continue: bool) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Recompact compacted this session and restarted Claude, which stopped: {}. Start again the \
+        "{RESTORE_PROMPT_OPENING}{}. Start again the \
 ones that are still needed, exactly as before (Bash with run_in_background or Monitor for \
 commands, CronCreate for scheduled prompts; check CronList first so none is doubled){}",
         items.join("; "),
@@ -2306,10 +2325,7 @@ fn split_launcher_args(args: &[String]) -> (Launch, Vec<String>) {
         at: env_usize("RECOMPACT_AT"),
         checkpoint_at: env_usize("RECOMPACT_CHECKPOINT_AT"),
         auto: std::env::var("RECOMPACT_AUTO").ok().map(|v| v != "0"),
-        kick:
-            "Continue the work from where you left off: the session was compacted at a checkpoint, \
-and your last message says what was done and what is next."
-                .into(),
+        kick: KICK_PROMPT.into(),
         max_cycles: 0,
         dir: None,
         interactive: false,
@@ -2634,6 +2650,7 @@ pub fn cmd_shell(args: &[String]) -> i32 {
             ));
         }
         let prompt = restore.or_else(|| kick.then(|| l.kick.clone()));
+        link_before_resume(&transcript, &twin);
         next_args = relaunch_args(&origin, &twin, &transcript, prompt.as_deref());
     }
 }
@@ -2734,6 +2751,14 @@ const SETTLE: Duration = Duration::from_millis(1500);
 fn build(req: &Value, copts: &ContinueOpts, at: usize) -> Phase {
     let (req, copts) = (req.clone(), copts.clone());
     Phase::Building(std::thread::spawn(move || run_handoff(&req, &copts, at)))
+}
+
+/// Right before claude opens the twin: link the helpers' records again, so a helper started
+/// after the twin was built can still be messaged from the twin.
+fn link_before_resume(transcript: &Path, twin: &str) {
+    if let Some(dir) = transcript.parent() {
+        link_twin_helpers(dir, twin);
+    }
 }
 
 /// Drop a twin that was never switched to.
@@ -2900,6 +2925,7 @@ fn step(h: &mut Handoff, ip: &mut InPlace, t: &mut dyn Term) -> Next {
                             &switch_notice(h, &r.twin, r.est),
                         );
                         crate::progress_update(json!({"phase": "switching"}));
+                        link_before_resume(&h.transcript, &r.twin);
                         t.type_resume(&r.twin, &h.transcript);
                         (
                             Next::Wait,
@@ -2933,6 +2959,7 @@ fn step(h: &mut Handoff, ip: &mut InPlace, t: &mut dyn Term) -> Next {
                     }),
                 )
             } else if tries < 2 {
+                link_before_resume(&h.transcript, &twin);
                 t.type_resume(&twin, &h.transcript);
                 (
                     Next::Wait,
@@ -2979,6 +3006,8 @@ as it is; recompact tries again when a later turn ends",
 
 /// Claude now has the twin open: re-arm, continue the work if it was mid-task, report.
 fn finish_switch(h: &Handoff, ip: &mut InPlace, t: &mut dyn Term, twin: &str, est: usize) -> Next {
+    // A `/resume <twin>` typed by the user skipped `link_before_resume`.
+    link_before_resume(&h.transcript, twin);
     ip.rearm = rearm_for(est, h.at);
     write_json(
         &ip.state.join("config.json"),
@@ -2987,7 +3016,7 @@ fn finish_switch(h: &Handoff, ip: &mut InPlace, t: &mut dyn Term, twin: &str, es
     let records = load_jsonl(&h.transcript.with_file_name(format!("{twin}.jsonl")));
     let kick = (h.req.get("kick") == Some(&json!(true)))
         .then(|| ip.l.kick.clone())
-        .or_else(|| has_active_goal(&records).then(|| "continue".to_string()));
+        .or_else(|| has_active_goal(&records).then(|| GOAL_KICK_PROMPT.to_string()));
     if let Some(k) = kick {
         t.type_prompt(&k);
     }
@@ -3173,7 +3202,7 @@ fn relaunch_args(
         out.push("--effort".into());
         out.push(e);
     }
-    if let Some(k) = kick.or_else(|| has_active_goal(&records).then_some("continue")) {
+    if let Some(k) = kick.or_else(|| has_active_goal(&records).then_some(GOAL_KICK_PROMPT)) {
         out.push(k.to_string());
     }
     out
@@ -3463,6 +3492,7 @@ fn restart_job(job: &Job, ip: &InPlace, bin: &str, h: &Handoff, twin: &str, est:
     if let Some(name) = get_s(&state, "name").filter(|n| !named && !n.is_empty()) {
         args.extend(["--name".to_string(), name.to_string()]);
     }
+    link_before_resume(&h.transcript, twin);
     args.extend(relaunch_args(
         ip.origin,
         twin,
