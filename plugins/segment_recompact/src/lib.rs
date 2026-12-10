@@ -23,6 +23,7 @@ mod gateway;
 mod launcher;
 mod push;
 mod rank;
+mod replay;
 pub mod state;
 mod state_check;
 mod statusline;
@@ -1230,6 +1231,9 @@ pub fn parse_opts(args: &[String]) -> (Vec<String>, Map<String, Value>) {
         "tier0",
         "probe",
         "no-model",
+        "probes",
+        "dry",
+        "raw",
     ];
     let mut positional = Vec::new();
     let mut opts = Map::new();

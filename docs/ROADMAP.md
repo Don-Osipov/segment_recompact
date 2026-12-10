@@ -298,6 +298,19 @@ What the measurement can and cannot see:
   `--samples` defaults to 1.
 
 Next:
-- [ ] A cheaper behavior score: more scored items per point (probe questions about details the
-      next turns used, mined mechanically), so fewer points reach the same power.
+- [x] A cheaper behavior score: the step replay (`eval run --mode steps`, v1.14 below).
+
+## v1.14 (2026-12): the step replay
+
+- [x] **Requests rebuild exactly.** Claude Code 2.1.300+ records every API request; a message hash is
+      SHA-256 of the message as sorted compact JSON, and every hash without a blob is a transcript
+      record (one record, an assistant reply joined by message id, or a run of user records). 15,932
+      of 15,932 requests in 144 sessions rebuilt (`eval check`).
+- [x] **Every step of the next turn is scored**, not only the first: the arm's history replaces the
+      history before the cut, the real messages since the cut follow, and each step is sampled once
+      against the real reply (exact, target, tool, kind). Claude Code renders an arm's session against
+      a local capture server, for free; for the full prefix the render equals the real request.
+- Held-out validation, 24 points at ~200k, Opus 5.5: exact 64% full, 56% twin (-8.4, -14.7 to -2.2),
+  33% last 20 messages only, 28% no history. Retest r = 0.80. A 5-point paired difference needs ~68
+  points at two samples per arm (first action: ~200). About $1.2-1.5 per arm per point.
 - [ ] Haiku against Sonnet as the summarizer, once that score exists.
