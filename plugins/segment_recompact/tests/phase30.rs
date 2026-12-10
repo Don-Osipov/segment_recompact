@@ -285,7 +285,8 @@ fn exact_copies_of_a_summary_collapse_to_one() {
         synthetic("syn1", "u1", body, &raw, &["ra1"], s),
         synthetic("syn2", "syn1", body, &raw, &["ra1"], s),
         synthetic("syn3", "syn2", body, &raw, &["ra1"], s),
-        queued("q1", "syn3", "yes to 1", s),
+        synthetic("synq", "syn3", "SUMMARY-OF-THE-TYPED-MESSAGE", &raw, &["q1"], s),
+        queued("q1", "synq", "yes to 1", s),
         user("u3", Some("q1"), "now write the report", s),
         text("a3", "u3", &format!("REPORT {}", "verbose ".repeat(6000)), s),
         user("u4", Some("a3"), "thanks", s),
@@ -297,6 +298,10 @@ fn exact_copies_of_a_summary_collapse_to_one() {
     let out = read_jsonl(&dir.join(format!("{latest}.jsonl")));
     let n = synthetic_texts(&out).iter().filter(|t| t.starts_with(body)).count();
     assert_eq!(n, 1, "three copies collapse to one");
+    assert!(
+        !synthetic_texts(&out).iter().any(|t| t.contains("SUMMARY-OF-THE-TYPED-MESSAGE")),
+        "a summary of a record still shown verbatim is dropped"
+    );
     assert_eq!(
         out.iter().filter(|r| r.pointer("/attachment/prompt").and_then(|v| v.as_str()) == Some("yes to 1")).count(),
         1

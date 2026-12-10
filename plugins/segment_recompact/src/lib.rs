@@ -3191,19 +3191,32 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
     // file), so it never lands between a tool_use and its tool_result.
     out.push(preamble);
 
-    // An exact copy of an earlier summary in the same turn adds nothing (older generations
-    // summarized re-emitted records again each cycle: 54 copies of one summary in one real twin).
+    // An exact copy of an earlier summary in the same turn adds nothing, and neither does a summary
+    // of records the twin still shows verbatim: older generations summarized re-emitted records
+    // (a message typed mid-turn, a tool lookup) again each cycle, 54 copies of one in a real twin.
     {
+        let shown: HashSet<String> = out
+            .iter()
+            .filter(|r| !truthy(r, "recompactSynthetic"))
+            .filter_map(rec_uuid)
+            .map(str::to_string)
+            .collect();
         let mut seen: HashSet<String> = HashSet::new();
         out.retain(|r| {
             if is_genuine_user(r) {
                 seen.clear();
                 return true;
             }
-            match synthetic_body(r) {
-                Some(body) => seen.insert(body.to_string()),
-                None => true,
+            let Some(body) = synthetic_body(r) else { return true };
+            let covered = r
+                .pointer("/recompactProvenance/coveredUuids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|u| u.as_str()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if !covered.is_empty() && covered.iter().all(|u| shown.contains(*u)) {
+                return false;
             }
+            seen.insert(body.to_string())
         });
     }
     // Summaries inherited from older generations carry older footers (or none); bring every one
