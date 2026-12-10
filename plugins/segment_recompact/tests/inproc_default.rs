@@ -224,8 +224,104 @@ fn only_the_end_of_the_window_skips_the_summarizer() {
     assert!(at_window_end("auto", 990_000, 1_000_000), "the overflow");
     assert!(at_window_end("auto", 170_000, 200_000), "a threshold in the last 15%");
     assert!(!at_window_end("auto", 600_000, 1_000_000), "a threshold with room left");
+    assert!(at_window_end("plugin", 990_000, 1_000_000), "recompact's own call after a turn ended at the window");
     assert!(!at_window_end("manual", 990_000, 1_000_000), "a /compact someone asked for");
     assert!(!at_window_end("auto", 990_000, 0), "window unknown");
+}
+
+#[test]
+fn inside_a_turn_the_plan_keeps_recent_output_and_lands_well_under_the_trigger() {
+    // Between turns: half the conversation, a quarter verbatim, any result taken.
+    let p = build_plan("manual", true, 170_000, 35_000, 135_000, 120_000, 21_000);
+    assert!(!p.mid_turn);
+    assert_eq!(p.steps.len(), 1);
+    assert_eq!(p.steps[0].tail, 33_750);
+    // Claude Code's threshold inside a turn: aim at 45% of the triggering size, the turn's newest
+    // output gets two thirds of the room above the system prompt, then less; accept up to 60%.
+    let p = build_plan("auto", true, 170_000, 35_000, 135_000, 120_000, 21_000);
+    assert!(p.mid_turn);
+    assert_eq!(p.steps[0].target, 76_500);
+    assert_eq!(p.room, 41_500);
+    assert_eq!(p.steps.iter().map(|s| s.tail).collect::<Vec<_>>(), vec![27_666, 21_000], "never less than the newest output");
+    assert_eq!(p.accept_at, 102_000);
+    // A threshold so close to the system prompt that the newest output cannot stay readable under
+    // 60%: nothing is built, and the compaction is declined until the turn ends.
+    assert!(build_plan("auto", true, 70_000, 35_000, 35_000, 120_000, 21_000).steps.is_empty());
+    // At a turn boundary Claude Code's `auto` is a plain compaction.
+    assert!(!build_plan("auto", false, 170_000, 35_000, 135_000, 120_000, 21_000).mid_turn);
+}
+
+#[test]
+fn a_turn_is_under_way_when_the_source_ends_in_a_tool_step() {
+    let s = session_id();
+    let rec = |kind: &str, content: Value| json!({"type": kind, "uuid": uuid_v4(), "sessionId": s, "isSidechain": false,
+                                                    "message": {"role": kind, "content": content}});
+    let prompt = rec("user", json!("read it"));
+    let call = rec("assistant", json!([{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]));
+    let result = rec("user", json!([{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]));
+    let reply = rec("assistant", json!([{"type": "text", "text": "done"}]));
+    assert!(inside_a_turn(&[prompt.clone(), call.clone(), result.clone()]));
+    assert!(inside_a_turn(&[prompt.clone(), call.clone()]));
+    assert!(!inside_a_turn(&[prompt.clone(), call, result, reply]));
+    assert!(!inside_a_turn(&[prompt]), "a prompt not yet answered is a boundary");
+}
+
+#[test]
+fn an_unseen_result_larger_than_the_room_is_never_shown_and_says_so() {
+    let s = session_id();
+    let source = vec![
+        json!({"type": "user", "uuid": "a1000000-0000-4000-8000-000000000001", "sessionId": s, "message": {"role": "user", "content": "read"}}),
+        json!({"type": "assistant", "uuid": "a1000000-0000-4000-8000-000000000002", "sessionId": s,
+               "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "big", "name": "Bash", "input": {}}]}}),
+        json!({"type": "user", "uuid": "b2000000-0000-4000-8000-000000000003", "sessionId": s,
+               "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "big", "content": "y".repeat(50_000)}]}}),
+    ];
+    let mut msgs = vec![
+        json!({"role": "user", "text": "", "toolUses": [], "handle": "a1000000-0000-4000-8000-000000000001"}),
+        json!({"role": "assistant", "text": "", "toolUses": [{"tool_use_id": "big", "tool": "Bash", "input": {}}]}),
+        json!({"role": "user", "text": "", "toolUses": [], "toolResults": [{"tool_use_id": "big", "text": "[recompact: elided]", "isError": false}]}),
+    ];
+    restore_unseen_results(&source, &mut msgs, 10_000);
+    let t = msgs[2]["toolResults"][0]["text"].as_str().unwrap();
+    assert!(t.contains("too large for the context window, so it was never shown") && t.contains("rehydrate b2000000"), "{t}");
+    restore_unseen_results(&source, &mut msgs, usize::MAX);
+    assert_eq!(msgs[2]["toolResults"][0]["text"].as_str().unwrap().len(), 50_000);
+}
+
+#[test]
+fn the_window_claude_code_reports_sets_the_default_mark() {
+    // A Sonnet or Opus plan with a 200k window: the model name alone reads as 1M (mark 500k).
+    let dir = tmp_dir();
+    let s = session_id();
+    let t = transcript(&dir, &s, 30_000);
+    start(&s, &t);
+    update_session(&s, |v| v["window"] = json!(200_000));
+    switch("on", None, Some(&s), None, Some(&t), false);
+    let d = on_inproc_due(&json!({"session_id": s, "transcript_path": t, "tokens": 150_000}));
+    assert_eq!(d["compact"], true, "{d}");
+    let text = switch("status", None, Some(&s), None, Some(&t), false);
+    assert!(text.contains("at 140k"), "{text}");
+}
+
+#[test]
+fn a_turn_that_ended_at_the_window_is_compacted_whatever_the_setting() {
+    // Claude Code's auto-compaction off, recompact's off too: "Prompt is too long" ends the turn.
+    let dir = tmp_dir();
+    let s = session_id();
+    let t = transcript(&dir, &s, 30_000);
+    start(&s, &t);
+    update_session(&s, |v| v["window"] = json!(200_000));
+    transcript(&dir, &s, 190_000);
+    let d = on_inproc_due(&json!({"session_id": s, "transcript_path": t, "tokens": 190_000}));
+    assert_eq!(d["compact"], true, "{d}");
+    assert_eq!(d["prompt"], KICK_PROMPT, "and the cut-off work goes on");
+    let roomy = session_id();
+    let t = transcript(&dir, &roomy, 30_000);
+    start(&roomy, &t);
+    update_session(&roomy, |v| v["window"] = json!(200_000));
+    transcript(&dir, &roomy, 120_000);
+    let d = on_inproc_due(&json!({"session_id": roomy, "transcript_path": t, "tokens": 120_000}));
+    assert_eq!(d["compact"], false, "room left: the setting decides");
 }
 
 #[test]

@@ -88,7 +88,7 @@ fn claude_pid_env() -> Option<u32> {
 
 /// The capability fields a session record shares with its process's record.
 const CAPABILITY: &[&str] = &[
-    "pid", "started", "version", "interactive", "active", "why", "engine_auto", "engine_auto_at",
+    "pid", "started", "version", "interactive", "active", "why", "engine_auto", "engine_auto_at", "window",
 ];
 
 fn write_state(path: &Path, v: &Value) {
@@ -143,6 +143,7 @@ pub fn on_inproc_start(input: &Value) -> Value {
         "why": if active { Value::Null } else { json!(why) },
         "engine_auto": input.get("engine_auto").cloned().unwrap_or(Value::Null),
         "engine_auto_at": input.get("engine_auto_at").cloned().unwrap_or(Value::Null),
+        "window": input.get("window").cloned().unwrap_or(Value::Null),
     });
     let mut proc_rec = cap.clone();
     proc_rec["session"] = json!(session);
@@ -263,11 +264,19 @@ fn config_for(rec: &Value, session: &str, model: &str, live: usize) -> Value {
         .filter(|s| s.job().is_none())
         .map(|s| s.config)
         .unwrap_or_else(launcher::env_config);
+    if let Some(w) = get_u(rec, "window").filter(|&w| w > 0) {
+        config["window"] = json!(w);
+    }
     if let Some(after) = rec.pointer("/last_twin/tokens").and_then(|v| v.as_u64()) {
         let at = launcher::mark_from(&config, session, model, live);
         config["rearm"] = json!(launcher::rearm_for(after as usize, at));
     }
     config
+}
+
+/// The size mark of an in-place session, with the window Claude Code reported.
+pub fn mark_for(rec: &Value, session: &str, model: &str, live: usize) -> usize {
+    launcher::mark_from(&config_for(rec, session, model, live), session, model, live)
 }
 
 /// Is the engine's own threshold at or under `size`, so that it compacts (in place, answered by
@@ -312,10 +321,11 @@ fn prewarm_if_due(
     }
 }
 
-/// Is this compaction Claude Code's overflow at the end of the window (or its threshold within the
-/// last 15% of it), where the twin must be made without a model request? `window` 0: unknown.
+/// Is this compaction at the end of the window (Claude Code's overflow, its threshold within the
+/// last 15%, or recompact's own call when a turn ended there), where the twin must be made without
+/// a model request? A `/compact` someone typed is theirs to wait for. `window` 0: unknown.
 pub fn at_window_end(trigger: &str, tokens: usize, window: usize) -> bool {
-    trigger == "auto" && window > 0 && tokens * 100 >= window * 85
+    trigger != "manual" && window > 0 && tokens * 100 >= window * 85
 }
 
 /// The verbatim tail of an in-place twin: a quarter of the conversation. The engine also
@@ -342,6 +352,11 @@ pub fn on_inproc_due(input: &Value) -> Value {
             v["engine_auto_at"] = at;
         });
     }
+    let mut rec = rec;
+    if let Some(w) = get_u(input, "window").filter(|&w| w > 0) {
+        update_session(session, |v| v["window"] = json!(w));
+        rec["window"] = json!(w);
+    }
     let transcript = hook_transcript(input);
     let kick_prompt = |kick: bool| -> Value {
         if !kick {
@@ -350,6 +365,12 @@ pub fn on_inproc_due(input: &Value) -> Value {
         let goal = transcript.as_deref().is_some_and(|t| has_active_goal(&load_jsonl(t)));
         json!(if goal { launcher::GOAL_KICK_PROMPT } else { launcher::KICK_PROMPT })
     };
+    // The turn ended: a compaction declined inside it may go now.
+    if rec.get("deferred").is_some() {
+        update_session(session, |v| {
+            v.as_object_mut().map(|o| o.remove("deferred"));
+        });
+    }
     let module_pending = input.get("pending").is_some_and(|p| p == &json!(true));
     if let Some(p) = rec.get("pending").filter(|p| p.is_object()).cloned() {
         update_session(session, |v| {
@@ -371,6 +392,21 @@ pub fn on_inproc_due(input: &Value) -> Value {
     let start = get_u(&rec, "start_tokens");
     let (at, _, target) = launcher::thresholds_from(&config, start, session, &model, live);
     prewarm_if_due(&rec, &config, on, session, &transcript, live, at, target);
+    // With its auto-compaction off, Claude Code does not compact at the window's end: the turn
+    // ends in "Prompt is too long", and so would every prompt after it. The session is at the
+    // window whatever recompact's own setting says, so it compacts now and carries on.
+    let window = get_u(&rec, "window").unwrap_or(0);
+    if window > 0 && live * 2 >= window {
+        let (records, _) = select_active(load_jsonl(&transcript));
+        // The output that overflowed was never sent, so no usage counts it (and the error reply
+        // records a usage of 0): estimate the whole conversation.
+        let calib = calibrate_lineage(&records);
+        let size = calib.current_tokens(&records).max(calib.context_tokens(&records)).max(live);
+        if at_window_end("plugin", size, window) {
+            return json!({"compact": true, "kick": true, "reason": format!("{} at a {} window", fmt_k(size), fmt_k(window)),
+                          "prompt": kick_prompt(true)});
+        }
+    }
     if !on {
         return no("auto-compaction is off for this session");
     }
@@ -728,27 +764,53 @@ pub fn twin_messages(
 
 /// The engine compacts inside a turn too (`auto`), between a tool's result and the request that
 /// shows it to the model. The results in the last row are ones the model has not read yet, so
-/// they go back whole, whatever the twin made of them.
-pub fn restore_unseen_results(source: &[Value], messages: &mut [Value]) {
+/// they go back whole, whatever the twin made of them, up to `max_chars` together. One that does
+/// not fit (at the window's end, a single result can be larger than the window) goes back as a
+/// marker that says it was never shown, not that it was read.
+pub fn restore_unseen_results(source: &[Value], messages: &mut [Value], max_chars: usize) {
     // The brief's own row closes the answer; the results the model has not read are the row before.
     let is_brief = |m: &Value| m["text"].as_str().is_some_and(|t| t.starts_with(crate::IN_PLACE_BRIEF_OPENING));
     let end = messages.len() - messages.iter().rev().take_while(|m| is_brief(m)).count();
     let Some(last) = messages[..end].last_mut() else { return };
     let Some(results) = last.get_mut("toolResults").and_then(|v| v.as_array_mut()) else { return };
-    let mut original: HashMap<String, String> = HashMap::new();
+    let mut original: HashMap<String, (String, String)> = HashMap::new();
     for r in source {
         for b in blocks_of(r).iter().filter(|b| block_type(b) == "tool_result") {
             if let Some(id) = b.get("tool_use_id").and_then(|v| v.as_str()) {
-                original.insert(id.to_string(), tool_result_text(b));
+                let sel = rec_uuid(r).map(|u| u.chars().take(8).collect()).unwrap_or_default();
+                original.insert(id.to_string(), (tool_result_text(b), sel));
             }
         }
     }
+    let mut left = max_chars;
     for res in results.iter_mut() {
         let id = res.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if let Some(text) = original.get(&id) {
+        let Some((text, sel)) = original.get(&id) else { continue };
+        let n = text.chars().count();
+        if n <= left {
+            left -= n;
             res["text"] = Value::String(text.clone());
+        } else {
+            let head: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+            res["text"] = json!(format!(
+                "[recompact: this tool output ({n} chars) came back too large for the context window, so it \
+was never shown; it begins \"{head}…\"; rehydrate {sel} to read it, or run the tool again for less]"
+            ));
         }
     }
+}
+
+/// Is the source inside a turn: does it end in a tool call or its result, rather than in the
+/// model's reply or a prompt? A compaction there lands between steps of work under way.
+pub fn inside_a_turn(source: &[Value]) -> bool {
+    let Some(last) = source
+        .iter()
+        .rev()
+        .find(|r| matches!(rec_type(r), "user" | "assistant") && !truthy(r, "isSidechain") && !truthy(r, "isMeta"))
+    else {
+        return false;
+    };
+    blocks_of(last).iter().any(|b| matches!(block_type(b), "tool_use" | "tool_result"))
 }
 
 /// Check the answer before the engine does: every tool use has its result in the next row, every
@@ -806,6 +868,111 @@ pub fn ascii_json(s: &str) -> String {
         }
     }
     out
+}
+
+/// A compaction inside a turn must leave the result at most this share of the size that
+/// triggered it, or Claude Code compacts again a step or two later.
+pub const ACCEPT_PERCENT: usize = 60;
+/// What such a compaction aims at, as a share of the triggering size.
+const AIM_PERCENT: usize = 45;
+
+pub struct PlanStep {
+    pub target: usize,
+    pub tail: usize,
+}
+
+/// How to build an in-place twin: the (target, verbatim tail) tries in order, and the largest
+/// result to accept. `room` is what the aim leaves above the system prompt and tools.
+pub struct BuildPlan {
+    pub mid_turn: bool,
+    pub steps: Vec<PlanStep>,
+    pub accept_at: usize,
+    pub room: usize,
+}
+
+/// Between turns (and for `/compact`, `/recompact`, the mark) the twin aims at half the
+/// conversation and keeps a quarter verbatim. Inside a turn (Claude Code's `auto`, at its
+/// threshold or the window's end), the turn's own recent tool output is what the model is acting
+/// on, so it stays readable: the twin aims at 45% of the triggering size, gives the turn's newest
+/// parts two thirds of the room above the system prompt and tools, compacts older history harder,
+/// and takes a smaller tail (a third, a sixth) only when the result would land over 60%. The tail
+/// never drops below `recent`, the turn's newest tool output: when even that cannot fit, no step
+/// is accepted and the compaction is declined (see `defer`).
+pub fn build_plan(
+    trigger: &str,
+    inside: bool,
+    trigger_size: usize,
+    overhead: usize,
+    conversation: usize,
+    mark_target: usize,
+    recent: usize,
+) -> BuildPlan {
+    let mid_turn = trigger == "auto" && inside;
+    if !mid_turn {
+        return BuildPlan {
+            mid_turn,
+            steps: vec![PlanStep {
+                target: (overhead + conversation / 2).min(mark_target).max(1),
+                tail: in_place_tail_budget(conversation),
+            }],
+            accept_at: usize::MAX,
+            room: usize::MAX,
+        };
+    }
+    let aim = (trigger_size * AIM_PERCENT / 100).max(1);
+    let room = aim.saturating_sub(overhead);
+    let accept_at = trigger_size * ACCEPT_PERCENT / 100;
+    // The turn's newest output plus the system prompt and tools already passes the bar: no twin
+    // that keeps it readable is accepted, so none is built.
+    if overhead + recent > accept_at {
+        return BuildPlan { mid_turn, steps: Vec::new(), accept_at, room };
+    }
+    let mut tails: Vec<usize> = [room * 2 / 3, room / 3, room / 6].into_iter().map(|t| t.max(recent).max(2000)).collect();
+    tails.dedup();
+    BuildPlan {
+        mid_turn,
+        steps: tails.into_iter().map(|tail| PlanStep { target: aim, tail }).collect(),
+        accept_at,
+        room,
+    }
+}
+
+/// The size of the turn's newest tool output, in characters: the last tool-result record.
+pub fn newest_output_chars(source: &[Value]) -> usize {
+    source
+        .iter()
+        .rev()
+        .find(|r| rec_type(r) == "user" && blocks_of(r).iter().any(|b| block_type(b) == "tool_result"))
+        .map(|r| {
+            blocks_of(r)
+                .iter()
+                .filter(|b| block_type(b) == "tool_result")
+                .map(|b| tool_result_text(b).chars().count())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Undo a twin that will not be used.
+fn discard_twin(dir: &Path, twin: &str) {
+    let path = dir.join(format!("{twin}.jsonl"));
+    let _ = fs::remove_file(&path);
+    crate::remove_push_index(&path);
+    lineage_remove(dir, twin);
+}
+
+/// A compaction this hook declines on purpose: `{skip, defer: true}`. The module answers Claude
+/// Code's `auto` with the skip and declines again, without building, until the turn ends.
+fn defer(out: Option<&Path>, reason: &str) -> i32 {
+    let body = json!({"skip": reason, "defer": true}).to_string();
+    match out {
+        Some(p) => {
+            let _ = fs::write(p, body);
+        }
+        None => println!("{body}"),
+    }
+    eprintln!("inproc-twin: {reason}");
+    0
 }
 
 fn fail(out: Option<&Path>, reason: &str) -> i32 {
@@ -906,28 +1073,69 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
     let model = live_status(&given).map(|s| s.1).unwrap_or_default();
     let config = config_for(&rec, &id, &model, now);
     let (_, _, mark_target) = launcher::thresholds_from(&config, None, &id, &model, now);
-    if !opts.contains_key("target") {
-        let target = (calib.overhead + conversation / 2).min(mark_target).max(1);
-        opts.insert("target".into(), Value::String(target.to_string()));
-    }
-    if !opts.contains_key("tail-budget") {
-        opts.insert("tail-budget".into(), Value::String(in_place_tail_budget(conversation).to_string()));
-    }
     // At the end of the window (the overflow, "prompt too long", arrives as `auto` like the
     // threshold) the twin must come fast: it takes the summaries the prewarm wrote and masks the
-    // rest. Anywhere else what the cache lacks is summarized: masking a long turn's results in the
-    // middle of it lost what the turn still needed (the model read them again, the context
-    // refilled, and Claude Code stopped compacting as thrashing).
+    // rest. Anywhere else what the cache lacks is summarized.
     let window = opts.get("window").and_then(|v| v.as_str()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
     let reported = opts.get("context-tokens").and_then(|v| v.as_str()).and_then(|s| s.parse::<usize>().ok());
-    if at_window_end(&trigger, now.max(reported.unwrap_or(0)), window) {
+    // At the overflow the output that overflowed was never sent, so neither the engine's last
+    // usage nor `now` counts it: the whole conversation is estimated too.
+    let trigger_size = now.max(calib.context_tokens(&live)).max(reported.unwrap_or(0));
+    let fast = at_window_end(&trigger, trigger_size, window);
+    if fast {
         opts.insert("cache-only".into(), Value::Bool(true));
     }
-    let o = launcher::continue_opts(&opts, get_s(&config, "summarize_with").or(Some("haiku")));
-    let (twin_id, rc) = continue_file(&dir, &id, &o);
-    if rc != 0 || twin_id == id {
-        return fail(out, "recompact made no smaller twin of this session");
+    let recent = calib.tokens(newest_output_chars(&live));
+    let mut plan = build_plan(&trigger, inside_a_turn(&live), trigger_size, calib.overhead, conversation, mark_target, recent);
+    let declined = |why: &str| {
+        update_session(&id, |v| v["deferred"] = json!({"size": trigger_size, "at": crate::now_unix()}));
+        defer(out, why)
+    };
+    let decline_reason = format!(
+        "recompact: in the middle of this turn no twin gets under {}% of {} without hiding the turn's recent tool \
+output; it compacts at the next turn boundary",
+        ACCEPT_PERCENT,
+        fmt_k(trigger_size)
+    );
+    // Declined once in this turn and not at the window's end: decline again without building
+    // (Claude Code asks again before every request).
+    if plan.mid_turn && !fast && rec.get("deferred").is_some_and(|d| d.is_object()) {
+        return declined(&decline_reason);
     }
+    // At the window's end something must be installed: when not even the newest output fits,
+    // it goes too (as a marker), and the smallest twin is taken.
+    if fast && plan.steps.is_empty() {
+        plan.steps.push(PlanStep { target: (trigger_size * AIM_PERCENT / 100).max(1), tail: 2000 });
+    }
+    let mut chosen: Option<(String, usize)> = None;
+    for (i, step) in plan.steps.iter().enumerate() {
+        let mut o_opts = opts.clone();
+        o_opts.entry("target").or_insert_with(|| Value::String(step.target.to_string()));
+        o_opts.entry("tail-budget").or_insert_with(|| Value::String(step.tail.to_string()));
+        let o = launcher::continue_opts(&o_opts, get_s(&config, "summarize_with").or(Some("haiku")));
+        let (twin_id, rc) = continue_file(&dir, &id, &o);
+        if rc != 0 || twin_id == id {
+            continue;
+        }
+        let (built, _) = select_active(load_jsonl(&dir.join(format!("{twin_id}.jsonl"))));
+        let tokens = calib.context_tokens(&built);
+        let last = i + 1 == plan.steps.len();
+        if tokens <= plan.accept_at || (last && fast) {
+            chosen = Some((twin_id, tokens));
+            break;
+        }
+        eprintln!("inproc-twin: tail {} gives {tokens} tokens, over {}", step.tail, plan.accept_at);
+        discard_twin(&dir, &twin_id);
+    }
+    let Some((twin_id, twin_estimate)) = chosen else {
+        if plan.mid_turn {
+            // Installed, it would refill to the threshold within a step or two and Claude Code
+            // would compact again and again (it stops that as "thrashing"). The next turn boundary
+            // compacts without a turn under way.
+            return declined(&decline_reason);
+        }
+        return fail(out, "recompact made no smaller twin of this session");
+    };
     // The session keeps its id and its file, so the twin is a record of this compaction (recall
     // reads its provenance), not the session's successor: out of the lineage, and out of the
     // project folder, where `/resume` would list it as a session.
@@ -957,7 +1165,18 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
     let body: String = twin.iter().map(|r| format!("{r}\n")).collect();
     let _ = fs::write(&twin_path, body);
     let (mut messages, stats) = twin_messages(&source, &twin, handles.as_ref());
-    restore_unseen_results(&source, &mut messages);
+    // What the model has not read yet goes back whole, within the room the plan left for it.
+    // At the window's end between turns (a turn that ended in "Prompt is too long"), the output
+    // that overflowed must not come back whole: a quarter of the window at most.
+    let unseen_tokens = if plan.mid_turn {
+        plan.room
+    } else if fast {
+        window / 4
+    } else {
+        usize::MAX
+    };
+    let unseen_chars = (unseen_tokens as f64 / calib.tokens_per_char.max(1e-6)) as usize;
+    restore_unseen_results(&source, &mut messages, unseen_chars);
     // A user turn whose images the twin elided is built, not kept: only the turns the twin left
     // whole are owed by handle.
     let whole: HashSet<&str> = messages.iter().filter_map(|m| m["handle"].as_str()).collect();
@@ -967,14 +1186,14 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
         unstore_twin(&dir, &twin_id);
         return fail(out, &format!("the twin does not map to engine rows: {e}"));
     }
-    let (twin_active, _) = select_active(twin.clone());
-    let twin_tokens = calib.context_tokens(&twin_active);
+    let twin_tokens = twin_estimate;
     update_session(&id, |v| {
         v["last_twin"] = json!({"twin": twin_id, "tokens": twin_tokens, "before": now,
                                 "trigger": trigger, "at": crate::now_unix()});
         v["compactions"] = json!(get_u(v, "compactions").unwrap_or(0) + 1);
         if let Some(o) = v.as_object_mut() {
             o.remove("nudged");
+            o.remove("deferred");
         }
     });
     let body = json!({

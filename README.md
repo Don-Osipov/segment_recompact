@@ -83,9 +83,11 @@ running; a helper started before the compaction still answers SendMessage after 
 
 - `/recompact` typed: compacts at once, with no model turn (or when the running turn ends).
 - `/compact`, and Claude Code's own auto-compaction (its threshold, and the overflow at the end of
-  the window): answered with the twin. At the end of the window it takes the summaries the prewarm
-  already wrote and masks the rest, in well under a second; elsewhere it summarizes what the cache
-  lacks.
+  the window): answered with the twin. Inside a turn the twin keeps the turn's newest tool output
+  readable and lands at about 45% of the size that triggered it, so Claude Code does not compact
+  again a step later; when that cannot be done under 60%, recompact declines until the turn ends.
+  At the end of the window it takes the summaries the prewarm already wrote and masks the rest, in
+  well under a second; elsewhere it summarizes what the cache lacks.
 - The size mark (`/recompact on 600k`, `RECOMPACT_AT`, else 500k; 140k on Haiku 4.5): checked each time
   the session goes idle after a turn, also with Claude Code's `autoCompactEnabled` off. A long
   autonomous turn is asked to reach a checkpoint, is compacted when it ends, and is told to continue.

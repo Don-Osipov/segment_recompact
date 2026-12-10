@@ -35,7 +35,7 @@ const READ_CHUNK = 3 * 1024 * 1024
 const TYPED = ['/recompact', '/segment-recompact:recompact']
 
 type Row = { role: string; handle?: string; toolResults?: unknown[] }
-type Answer = { messages?: unknown[]; skip?: string; twin?: string; generation?: number }
+type Answer = { messages?: unknown[]; skip?: string; defer?: boolean; twin?: string; generation?: number }
 
 async function home($: any): Promise<string> {
   return (await $.env.get('RECOMPACT_HOME')) ?? `${(await $.env.get('HOME')) ?? ''}/.claude/recompact`
@@ -73,12 +73,14 @@ async function report($: any, interactive: boolean, disabled?: string): Promise<
   const id = await $.session.id()
   const { transcriptPath } = await $.session.info()
   const { version } = await $.session.version()
+  const { context } = await $.session.usage()
   const answer = await callBinary($, 'inproc-start', {
     session_id: id,
     transcript_path: transcriptPath,
     version,
     interactive,
     disabled,
+    window: context.window,
     ...(await engineAuto($)),
   })
   return answer?.active === true
@@ -175,6 +177,14 @@ export const register: Register = on => {
     }
     const stem = `${await home($)}/inproc/work/${id}-${Date.now()}-${seq++}`
     const answer = await buildTwin($, e, stem)
+    if (answer?.defer === true && e.trigger === 'auto') {
+      // Inside a turn no twin got far enough under the threshold without hiding the turn's
+      // recent output; installed, Claude Code would compact again a step later. The next turn
+      // boundary compacts instead (Claude Code's threshold fires again before its first request).
+      // The binary remembers the decline and repeats it without building, except at the
+      // window's end, which only it can see (the output that overflowed is in no usage).
+      return { skip: answer.skip ?? 'recompact: compacts at the next turn boundary' }
+    }
     if (answer?.messages === undefined) {
       const why = answer?.skip ?? 'no twin'
       // recompact's own call (the mark, /recompact) is not worth a summary by the engine;
@@ -206,7 +216,9 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) turnEnded = true
+    if (e.agentId === undefined) {
+      turnEnded = true
+    }
     return next(e)
   })
 

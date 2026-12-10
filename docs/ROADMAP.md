@@ -349,15 +349,24 @@ inside the running process instead.
       searches there, and the originals stay above the compact boundary in the live file (archived).
 - [x] **Status.** `/recompact status` and `recompact doctor` name the path a session takes and why.
 
+- [x] **Inside a turn, no thrashing.** Claude Code's `auto` inside a turn masked the turn's own
+      results; the model read them again and Claude Code stopped compacting as thrashing. Now the
+      twin keeps the turn's newest output readable (never less than the newest tool result) and
+      aims at 45% of the triggering size, accepting up to 60%; otherwise the module declines
+      (`{skip}`) until the turn ends. Live: 24 reads in one turn at a 200k auto window, 4 in-place
+      compactions (175-255 ms), no read repeated, no thrashing; at a 100k window (system prompt
+      35k, reads 21k) it declined and the turn finished.
+- [x] **The window's end.** With Claude Code's auto-compaction off, an overflow ends the turn in
+      "Prompt is too long" and nothing compacts; the module now compacts at the next idle
+      (cache-only) and sends the continue prompt. A result too large to fit goes back as a marker
+      that says it was never shown. The window Claude Code reports sets the mark (140k on a 200k
+      Sonnet or Opus plan, not the 500k a model name suggests).
+
 Open:
-- [ ] A mid-turn compaction masks the turn's own bulk results (masks beat summaries on size, so the
-      plan never summarizes them). A model that kept its findings only in those results read them
-      again, the context refilled, and Claude Code stopped compacting as thrashing (scratch run,
-      `autoCompactWindow` 100k, five 21k-token reads reported only at the end). Recall pages a big
-      result (page 1 of 7), so the model re-read instead. Candidates: summarize the current turn's
-      unreported results, or a recall that returns the lines a question needs.
-- [ ] The overflow ("prompt too long") was not reached in a live run; its fast branch is tested
-      offline only.
+- [ ] Haiku still disowns its own per-step notes at the end of a long turn after several
+      compactions ("the other 23 reads came back as elision markers"), though it re-read nothing.
+      Recall pages a big result (page 1 of 7); a recall that returns the lines a question needs
+      would let it check instead.
 - [ ] Push recall in place: the push index belongs to the twin, and the session's own hooks do not
       read it.
 - [ ] Subagent compactions (`agentId`) still go to the engine.

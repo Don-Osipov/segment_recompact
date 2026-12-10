@@ -1514,7 +1514,7 @@ pub(crate) fn mark_from(config: &Value, session: &str, model: &str, live: usize)
     let model = if model.is_empty() { get_s(config, "launch_model").unwrap_or("") } else { model };
     user_at(Some(session))
         .or_else(|| get_u(config, "at"))
-        .unwrap_or_else(|| default_at(window_for(model, live)))
+        .unwrap_or_else(|| default_at(get_u(config, "window").unwrap_or_else(|| window_for(model, live))))
 }
 
 /// `thresholds` for a config (a launcher's, a job's, or the environment's) and the size the
@@ -1531,7 +1531,8 @@ pub(crate) fn thresholds_from(
     } else {
         model
     };
-    let window = window_for(model, live);
+    // The window Claude Code reports (the in-place module passes it) beats the guess from the model.
+    let window = get_u(config, "window").unwrap_or_else(|| window_for(model, live));
     let at = mark_from(config, session, model, live);
     let checkpoint =
         get_u(config, "checkpoint_at").unwrap_or_else(|| default_checkpoint(at, window));
@@ -4823,10 +4824,16 @@ pub fn switch(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let live = transcript.and_then(live_status);
+    let in_place_rec = session.and_then(|s| crate::inproc::active_for(Some(s)));
     let at = match (shell, session, &live) {
+        (_, Some(id), Some((t, m))) if in_place_rec.is_some() => {
+            crate::inproc::mark_for(in_place_rec.as_ref().expect("checked"), id, m, *t)
+        }
         (Some(sh), Some(id), Some((t, m))) => thresholds(sh, id, m, *t).0,
         (_, _, Some((t, m))) => user_at(session).unwrap_or_else(|| default_at_for(m, *t)),
-        _ => user_at(session).unwrap_or_else(|| default_at(1_000_000)),
+        _ => user_at(session).unwrap_or_else(|| {
+            default_at(in_place_rec.as_ref().and_then(|r| get_u(r, "window")).unwrap_or(1_000_000))
+        }),
     };
     let now = live
         .as_ref()
