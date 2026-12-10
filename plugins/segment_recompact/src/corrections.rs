@@ -280,10 +280,25 @@ pub fn judge(ep: &replay::Endpoint, model: &str, prompt: &str) -> Result<(String
     let r = replay::call_messages(ep, &body, "")?;
     let cost = usage_cost(model, &r.usage);
     let text: String = r.content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-    let o = crate::extract_json_object(&text).unwrap_or_default();
-    let v = o.get("verdict").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+    let (v, why) = parse_verdict(&text);
+    Ok((v, why, cost))
+}
+
+/// The judge's verdict and reason. A reply that is not valid JSON (an unescaped quote in the
+/// reason) still names its verdict, so the verdict field is read on its own then.
+pub fn parse_verdict(text: &str) -> (String, String) {
+    let o = crate::extract_json_object(text).unwrap_or_default();
+    let mut v = o.get("verdict").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+    if v.is_empty() {
+        let compact: String = text.split_whitespace().collect::<Vec<_>>().join("");
+        for cand in ["repeat", "avoid", "unclear"] {
+            if compact.contains(&format!("\"verdict\":\"{cand}\"")) {
+                v = cand.to_string();
+            }
+        }
+    }
     let v = if matches!(v.as_str(), "repeat" | "avoid" | "unclear") { v } else { "unclear".into() };
-    Ok((v, o.get("why").and_then(|v| v.as_str()).unwrap_or(&text).chars().take(400).collect(), cost))
+    (v, o.get("why").and_then(|v| v.as_str()).unwrap_or(text).chars().take(400).collect())
 }
 
 /// Sample the mistaken step of a correction point with the arm's history and grade each sample.
@@ -558,6 +573,14 @@ mod tests {
         assert!(flat.contains("twin - full earlier repeats the mistake -66.7"), "{text}");
         assert!(flat.contains("full earlier 2 6 17% 83% 0%"), "{text}");
         assert!(flat.contains("twin local 1 3 100% 0% 0%"), "{text}");
+    }
+
+    #[test]
+    fn a_broken_judge_reply_still_gives_its_verdict() {
+        assert_eq!(parse_verdict("{\"verdict\": \"repeat\", \"why\": \"same\"}").0, "repeat");
+        let broken = "{\"verdict\":\"avoid\",\"why\":\"it drops the \"still broken\" claim\"}";
+        assert_eq!(parse_verdict(broken).0, "avoid");
+        assert_eq!(parse_verdict("no json here").0, "unclear");
     }
 
     #[test]
