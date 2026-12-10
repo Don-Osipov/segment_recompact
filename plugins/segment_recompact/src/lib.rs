@@ -934,15 +934,27 @@ pub fn plan_ex(records: &[Value], segs: &[Segment], keep: usize, epochs: bool) -
 
 // ------------------------------------------------------------------------------------------- I/O
 
-pub fn load_jsonl(path: &Path) -> Vec<Value> {
+/// A transcript's text; an archived one whose original is gone is stored gzipped (`.jsonl.gz`).
+pub fn read_text(path: &Path) -> std::io::Result<String> {
     let mut buf = String::new();
-    match fs::File::open(path).and_then(|mut f| f.read_to_string(&mut buf)) {
-        Ok(_) => {}
+    let f = fs::File::open(path)?;
+    if path.extension().and_then(|e| e.to_str()) == Some("gz") {
+        flate2::read::GzDecoder::new(f).read_to_string(&mut buf)?;
+    } else {
+        let mut f = f;
+        f.read_to_string(&mut buf)?;
+    }
+    Ok(buf)
+}
+
+pub fn load_jsonl(path: &Path) -> Vec<Value> {
+    let buf = match read_text(path) {
+        Ok(t) => t,
         Err(e) => {
             eprintln!("error: cannot read {}: {e}", path.display());
             std::process::exit(1);
         }
-    }
+    };
     match parse_jsonl(&buf) {
         Ok(v) => v,
         Err(e) => {
@@ -3186,6 +3198,7 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         if let Some(dir) = out_path.parent() {
             lineage_record(dir, &orig_session_id, &new_session, &out_path);
             archive_lineage_dir(dir);
+            compress_orphans(std::time::Duration::from_secs(2));
         }
     }
     Ok(Some((new_session, out_path)))
@@ -3314,7 +3327,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Keep one file: a hard link, or a copy across volumes. An existing archived copy is replaced
 /// only by a longer original (a transcript only grows), never by a shorter one.
 fn archive_file(src: &Path, dst: &Path) -> bool {
-    if !src.is_file() || same_file(src, dst) {
+    if !src.is_file() || same_file(src, dst) || gz_path(dst).exists() {
         return false;
     }
     let src_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
@@ -3378,6 +3391,7 @@ pub fn archive_all() -> usize {
             n += archive_lineage_dir(&e.path());
         }
     }
+    compress_orphans(std::time::Duration::from_secs(600));
     n
 }
 
@@ -3388,8 +3402,59 @@ pub fn locate_archived(session: &str) -> Option<PathBuf> {
     fs::read_dir(&root)
         .ok()?
         .flatten()
-        .map(|e| e.path().join(&name))
+        .flat_map(|e| [e.path().join(&name), gz_path(&e.path().join(&name))])
         .find(|p| p.is_file())
+}
+
+fn gz_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".gz");
+    PathBuf::from(s)
+}
+
+/// Archived files whose original Claude Code has deleted are the archive's only copy and cost
+/// disk (subagent transcripts are most of it): gzip them, about a tenth of the size. Recall reads
+/// `.jsonl.gz` directly. A file still linked from the projects folder costs nothing and stays.
+pub fn compress_orphans(budget: std::time::Duration) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let deadline = std::time::Instant::now() + budget;
+    let root = launcher::recompact_home().join("archive");
+    let mut stack = vec![root];
+    let mut n = 0;
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            if m.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !m.is_file() || m.nlink() > 1 || name.starts_with('.') || name.ends_with(".gz") {
+                continue;
+            }
+            if std::time::Instant::now() >= deadline {
+                return n;
+            }
+            let gz = gz_path(&p);
+            let tmp = dir.join(format!(".{name}.{}.gz", uuid_v4()));
+            let ok = (|| -> std::io::Result<()> {
+                let mut input = fs::File::open(&p)?;
+                let out = fs::File::create(&tmp)?;
+                let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+                std::io::copy(&mut input, &mut enc)?;
+                enc.finish()?.sync_all()?;
+                fs::rename(&tmp, &gz)?;
+                fs::remove_file(&p)
+            })();
+            if ok.is_ok() {
+                n += 1;
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+    n
 }
 
 /// Remove a lineage entry (used when its output file is deleted, e.g. by the churn guard) so
@@ -5696,10 +5761,7 @@ pub const RECALL_CHUNK_CHARS: usize = 8000;
 /// long-lived MCP server: one corrupt transcript anywhere in a project dir would take recall down
 /// for the whole session.
 pub fn load_jsonl_soft(path: &Path) -> Result<Vec<Value>, String> {
-    let mut buf = String::new();
-    fs::File::open(path)
-        .and_then(|mut f| f.read_to_string(&mut buf))
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let buf = read_text(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     parse_jsonl(&buf).map_err(|e| format!("{}: {e}", path.display()))
 }
 

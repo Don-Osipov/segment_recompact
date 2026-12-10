@@ -92,5 +92,14 @@ fn a_deleted_original_is_still_recalled_from_the_archive() {
     let got = rehydrate_select(&twin, "0").expect("the summary still resolves");
     let text = got.iter().map(|r| r.to_string()).collect::<String>();
     assert!(text.contains("the failing row is 48213"), "the exact figure comes back");
+
+    // The archive is now the only copy: it is gzipped, and recall reads it the same.
+    assert_eq!(compress_orphans(std::time::Duration::from_secs(30)), 2, "the original and its subagent file");
+    assert!(!kept.exists());
+    assert!(home.join("archive/-tmp-p").join(format!("{S}.jsonl.gz")).is_file());
+    let got = rehydrate_select(&twin, "0").expect("the summary resolves from the gzipped original");
+    assert!(got.iter().map(|r| r.to_string()).collect::<String>().contains("the failing row is 48213"));
+    // A later pass does not archive or compress it again.
+    assert_eq!(compress_orphans(std::time::Duration::from_secs(30)), 0);
     let _ = fs::remove_dir_all(&root);
 }
