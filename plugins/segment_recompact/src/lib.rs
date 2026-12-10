@@ -3377,6 +3377,16 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
             archive_lineage_dir(dir);
         }
     }
+    // The helpers' records live under the source's session id; the twin needs them under its own.
+    if let (Some(src_dir), Some(parent), Some(twin_dir)) = (
+        src.parent(),
+        src.file_stem().and_then(|s| s.to_str()),
+        out_path.parent(),
+    ) {
+        let src_dir = if src_dir.as_os_str().is_empty() { Path::new(".") } else { src_dir };
+        let twin_dir = if twin_dir.as_os_str().is_empty() { Path::new(".") } else { twin_dir };
+        link_helpers(src_dir, parent, twin_dir, &new_session);
+    }
     Ok(Some((new_session, out_path)))
 }
 
@@ -3557,6 +3567,122 @@ pub fn archive_lineage_dir(dir: &Path) -> usize {
     n
 }
 
+// ---------------------------------------------------------------------------- helper records
+//
+// Claude Code keeps each helper (Agent tool) record under the session that started it:
+// `<dir>/<session>/subagents/agent-<id>.jsonl` and `agent-<id>.meta.json` (the meta file holds
+// `worktreePath` for an isolated helper). A twin is a new session id, so without these files a
+// resumed twin cannot message a helper started before the switch ("No transcript found", "its
+// worktree is not recorded"). The twin's folder gets a hard link to each, from the parent and
+// from every older generation (a helper can outlive several switches); the newest generation's
+// file wins. A hard link shares the inode, so a helper's later writes show in both folders.
+
+/// Session ids whose helper folders a twin inherits, newest first: `parent`, then its ancestors
+/// in the lineage registry of `dir`.
+fn helper_chain(dir: &Path, parent: &str) -> Vec<String> {
+    let m = lineage_load(dir);
+    let mut chain = vec![parent.to_string()];
+    while let Some(up) = m
+        .get(chain.last().unwrap())
+        .and_then(|v| v.get("parent"))
+        .and_then(|p| p.as_str())
+    {
+        if chain.iter().any(|c| c == up) || chain.len() > 1000 {
+            break;
+        }
+        chain.push(up.to_string());
+    }
+    chain
+}
+
+/// The helper folders of one session: in the project folder, then in recompact's archive (where
+/// they survive Claude Code's cleanup of an old generation).
+fn helper_folders(dir: &Path, session: &str) -> Vec<PathBuf> {
+    let mut out = vec![dir.join(session).join("subagents")];
+    if let Some(proj) = dir.file_name() {
+        out.push(launcher::recompact_home().join("archive").join(proj).join(session).join("subagents"));
+    }
+    out
+}
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Link the helper records of `parent` (in `src_dir`) and its ancestors into `twin`'s folder in
+/// `twin_dir`. Idempotent: run when the twin is built and again right before the switch, so a
+/// helper started in between is linked too. A file the twin's folder already holds is replaced
+/// only by a longer one that is not older (never by a shorter one, and never over the twin's own
+/// newer record). Returns the files linked.
+pub fn link_helpers(src_dir: &Path, parent: &str, twin_dir: &Path, twin: &str) -> usize {
+    if parent.is_empty() || twin.is_empty() || parent == twin {
+        return 0;
+    }
+    let dst = twin_dir.join(twin).join("subagents");
+    let mut seen: HashSet<std::ffi::OsString> = HashSet::new();
+    let mut n = 0;
+    for session in helper_chain(src_dir, parent) {
+        if session == twin {
+            continue;
+        }
+        for folder in helper_folders(src_dir, &session) {
+            if folder == dst {
+                continue;
+            }
+            for e in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let p = e.path();
+                if !p.is_file() || !seen.insert(e.file_name()) {
+                    continue;
+                }
+                let to = dst.join(e.file_name());
+                if let (Some(have), Some(src)) = (modified(&to), modified(&p)) {
+                    if have > src {
+                        continue;
+                    }
+                }
+                n += archive_file(&p, &to) as usize;
+            }
+        }
+    }
+    n
+}
+
+/// `link_helpers` for a twin recorded in the lineage registry of `dir`.
+pub fn link_twin_helpers(dir: &Path, twin: &str) -> usize {
+    let parent = lineage_load(dir)
+        .get(twin)
+        .and_then(|v| v.get("parent"))
+        .and_then(|p| p.as_str())
+        .map(String::from);
+    parent.map_or(0, |p| link_helpers(dir, &p, dir, twin))
+}
+
+/// Undo `link_helpers` for a twin that is dropped before anyone used it: remove each file in its
+/// helper folder that is a link to (or a same-length copy of) an ancestor's file, then the
+/// folders if they are empty. Nothing else is removed.
+fn unlink_twin_helpers(dir: &Path, parent: &str, twin: &str) {
+    let dst = dir.join(twin).join("subagents");
+    let Ok(entries) = fs::read_dir(&dst) else { return };
+    let folders: Vec<PathBuf> = helper_chain(dir, parent)
+        .iter()
+        .filter(|s| s.as_str() != twin)
+        .flat_map(|s| helper_folders(dir, s))
+        .collect();
+    for e in entries.flatten() {
+        let p = e.path();
+        let len = fs::metadata(&p).map(|m| m.len()).ok();
+        let held = folders.iter().any(|f| {
+            let q = f.join(e.file_name());
+            same_file(&p, &q) || (q.is_file() && fs::metadata(&q).map(|m| m.len()).ok() == len)
+        });
+        if p.is_file() && held {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    let _ = fs::remove_dir(&dst);
+    let _ = fs::remove_dir(dir.join(twin));
+}
+
 /// Archive the originals behind every twin under `~/.claude/projects`.
 pub fn archive_all() -> usize {
     let Some(home) = std::env::var_os("HOME") else { return 0 };
@@ -3585,6 +3711,9 @@ pub fn locate_archived(session: &str) -> Option<PathBuf> {
 /// resolution can never route to a session that no longer exists.
 pub fn lineage_remove(dir: &Path, child: &str) {
     let mut m = lineage_load(dir);
+    if let Some(parent) = m.get(child).and_then(|v| v.get("parent")).and_then(|p| p.as_str()) {
+        unlink_twin_helpers(dir, parent, child);
+    }
     if m.remove(child).is_some() {
         let _ = fs::write(
             lineage_path_for(dir),

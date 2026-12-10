@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 use crate::term::{InputBox, Proxy};
 use crate::{
     calibrate_lineage, continue_session, has_active_goal, lineage_latest, lineage_remove,
-    load_jsonl, locate_session, parse_opts, prompt_tokens, rec_type, resume_command, resume_flags,
+    link_twin_helpers, load_jsonl, locate_session, parse_opts, prompt_tokens, rec_type, resume_command, resume_flags,
     select_active, short_id, summarize_for_plan, truthy, ContinueOpts, SummarizeCfg, CANCEL,
     DEFAULT_THRESHOLD,
 };
@@ -2634,6 +2634,7 @@ pub fn cmd_shell(args: &[String]) -> i32 {
             ));
         }
         let prompt = restore.or_else(|| kick.then(|| l.kick.clone()));
+        link_before_resume(&transcript, &twin);
         next_args = relaunch_args(&origin, &twin, &transcript, prompt.as_deref());
     }
 }
@@ -2734,6 +2735,14 @@ const SETTLE: Duration = Duration::from_millis(1500);
 fn build(req: &Value, copts: &ContinueOpts, at: usize) -> Phase {
     let (req, copts) = (req.clone(), copts.clone());
     Phase::Building(std::thread::spawn(move || run_handoff(&req, &copts, at)))
+}
+
+/// Right before claude opens the twin: link the helpers' records again, so a helper started
+/// after the twin was built can still be messaged from the twin.
+fn link_before_resume(transcript: &Path, twin: &str) {
+    if let Some(dir) = transcript.parent() {
+        link_twin_helpers(dir, twin);
+    }
 }
 
 /// Drop a twin that was never switched to.
@@ -2900,6 +2909,7 @@ fn step(h: &mut Handoff, ip: &mut InPlace, t: &mut dyn Term) -> Next {
                             &switch_notice(h, &r.twin, r.est),
                         );
                         crate::progress_update(json!({"phase": "switching"}));
+                        link_before_resume(&h.transcript, &r.twin);
                         t.type_resume(&r.twin, &h.transcript);
                         (
                             Next::Wait,
@@ -2933,6 +2943,7 @@ fn step(h: &mut Handoff, ip: &mut InPlace, t: &mut dyn Term) -> Next {
                     }),
                 )
             } else if tries < 2 {
+                link_before_resume(&h.transcript, &twin);
                 t.type_resume(&twin, &h.transcript);
                 (
                     Next::Wait,
@@ -2979,6 +2990,8 @@ as it is; recompact tries again when a later turn ends",
 
 /// Claude now has the twin open: re-arm, continue the work if it was mid-task, report.
 fn finish_switch(h: &Handoff, ip: &mut InPlace, t: &mut dyn Term, twin: &str, est: usize) -> Next {
+    // A `/resume <twin>` typed by the user skipped `link_before_resume`.
+    link_before_resume(&h.transcript, twin);
     ip.rearm = rearm_for(est, h.at);
     write_json(
         &ip.state.join("config.json"),
@@ -3463,6 +3476,7 @@ fn restart_job(job: &Job, ip: &InPlace, bin: &str, h: &Handoff, twin: &str, est:
     if let Some(name) = get_s(&state, "name").filter(|n| !named && !n.is_empty()) {
         args.extend(["--name".to_string(), name.to_string()]);
     }
+    link_before_resume(&h.transcript, twin);
     args.extend(relaunch_args(
         ip.origin,
         twin,
