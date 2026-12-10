@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::Value;
 
 use crate::{
-    content, human_queued_text, is_genuine_user, is_human_queued, rec_type, truncate_head_tail,
+    content, cut_marked, human_queued_text, is_genuine_user, is_human_queued, rec_type, recall_sel,
 };
 
 /// Where a mention came from. Tool output is the noisiest source (an `ls` lists every path), so a
@@ -405,7 +405,7 @@ pub fn error_evidence(
                 .unwrap_or_else(|| "tool".into());
             out.push((
                 tool,
-                truncate_head_tail(&text, each, 0.6).replace('\n', " ⏎ "),
+                cut_marked(&text, each, 0.6, "this error", &recall_sel(&records[i])).replace('\n', " ⏎ "),
             ));
             if out.len() >= max_errors {
                 return out;
