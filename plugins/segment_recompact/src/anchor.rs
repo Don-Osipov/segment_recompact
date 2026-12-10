@@ -221,8 +221,16 @@ fn unescape_json_text(s: &str) -> String {
         .replace("\\\\", "\\")
 }
 
+/// The voiced text of one record as `Mentions` reads it: (voice weight, unescaped text).
+pub(crate) fn voiced(r: &Value) -> Vec<(u8, String)> {
+    voiced_text(r)
+        .into_iter()
+        .map(|(v, t)| (v as u8, unescape_json_text(&t)))
+        .collect()
+}
+
 /// Split text into candidate tokens for vocabulary lookup.
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| {
         c.is_whitespace()
             || matches!(

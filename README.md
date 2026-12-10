@@ -186,7 +186,18 @@ A compacted twin:
 
 Everything removed stays addressable. Each summary footer and each marker carries an 8-character id
 that the `recall` MCP tool resolves across every project directory, and `recall(query=…)` searches
-the originals behind a session's whole compaction lineage.
+the originals behind a session's whole compaction lineage. A query ranks records by the rarity of
+the words they hold, marks a hit that is the answer to an earlier recall, and says when a later
+record changed the file a hit is about. `recall(file=…)` lists every read, edit and write of one
+file, oldest first.
+
+A resumed session rarely asks. So each twin is written with an index of the exact values its
+source held and it no longer shows (`.recompact-push-<id>.json`, next to the twin), and two hooks
+read it. When your message names one of them, or a tool call's input names a commit, an id, a
+figure or a link the twin no longer shows, the hook adds the verbatim line around it and the
+recall id of the removed record: at most 1,500 characters, once per item in a session, and
+nothing when nothing matches. It never blocks a call. `RECOMPACT_PUSH=0` turns it off, and
+`recompact push show <twin.jsonl> --prompt "…"` prints what a message would add.
 
 Sizes are what the model is sent: visible text at the session model's measured tokenizer ratio,
 plus system and tool overhead. (The raw record size overstates a resumed twin by a median 3.6x.)

@@ -21,11 +21,15 @@ mod brief;
 mod eval;
 mod gateway;
 mod launcher;
+mod push;
+mod rank;
 pub mod state;
 mod state_check;
 mod statusline;
 mod term;
 pub use accounting::*;
+pub use push::*;
+pub use rank::{query_terms, recall_file, recall_query};
 pub use anchor::*;
 pub use brief::*;
 pub use eval::{cmd_eval, EVAL_USAGE};
@@ -47,8 +51,11 @@ recompact assemble  <session.jsonl> <summaries.json> [--keep K] [--out <path>]\n
 recompact assemble  <session.jsonl> --mode mask [--keep K] [--out <path>]\n  \
 recompact verify    <assembled.jsonl> [--source <session.jsonl>]\n  \
 recompact probe     <session.jsonl>\n  \
-recompact recall    [id] [--query \"words\"] [--session S]   (read back what compaction\n                      \
-removed; inside Claude Code the current session is known)\n  \
+recompact recall    [id] [--query \"words\"] [--file PATH] [--session S]   (read back what\n                      \
+compaction removed; --file lists what happened to one file; inside\n                      \
+Claude Code the current session is known)\n  \
+recompact push      check | show  (what the hooks add when a message or a tool call\n                      \
+names something compaction removed; `recompact push` for usage)\n  \
 recompact rehydrate <compacted.jsonl> [part-key | ordinal | uuid | uuid-prefix>=8]\n  \
 recompact mcp       [project-dir]  (MCP stdio server exposing `recall`;\n                      \
 started by the plugin, not normally run by hand)\n  \
@@ -1222,6 +1229,7 @@ pub fn parse_opts(args: &[String]) -> (Vec<String>, Map<String, Value>) {
         "original",
         "tier0",
         "probe",
+        "no-model",
     ];
     let mut positional = Vec::new();
     let mut opts = Map::new();
@@ -2401,9 +2409,11 @@ pub fn attachment_type(r: &Value) -> Option<&str> {
 pub fn is_ceremony(r: &Value) -> bool {
     match attachment_type(r) {
         Some(t) if CEREMONY_ATTACHMENTS.contains(&t) => true,
+        // A pushed excerpt is a copy of a record recall still holds; the next twin's index
+        // carries its identifiers again.
         Some("hook_additional_context") => {
             serde_json::to_string(r.get("attachment").unwrap_or(&Value::Null))
-                .is_ok_and(|s| s.contains(ORIENT_MARKER))
+                .is_ok_and(|s| s.contains(ORIENT_MARKER) || s.contains(PUSH_MARKER))
         }
         _ => false,
     }
@@ -3646,6 +3656,19 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         }
     }
 
+    // What the source held and this twin no longer shows, for the hooks to deliver when named.
+    let push_index = write_push_index(
+        &records,
+        &out,
+        &mentions.vocab,
+        &anchor_skip,
+        path_root.as_deref(),
+        &src,
+        &out_path,
+        &new_session,
+        &orig_session_id,
+    );
+
     let (kept_ids, total_ids, missing_ids) = retention(
         &mentions,
         &visible_identifiers(&out, &mentions.vocab),
@@ -3685,6 +3708,19 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                     missing_ids.iter().map(|m| format!("`{}`", truncate(m, 40))).collect::<Vec<_>>().join(", ")
                 )
             }
+        );
+    }
+    if let Some(doc) = push_index
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok().map(|v| (s.len(), v)))
+    {
+        eprintln!(
+            "  push index: {} identifier(s), {} call(s), {} error line(s) no longer shown ({} KB)",
+            doc.1["ids"].as_object().map_or(0, |m| m.len()),
+            doc.1["calls"].as_object().map_or(0, |m| m.len()),
+            doc.1["errs"].as_array().map_or(0, |a| a.len()),
+            doc.0 / 1024
         );
     }
     eprintln!(
@@ -5691,6 +5727,7 @@ pub fn continue_file(dir: &Path, latest: &str, o: &ContinueOpts) -> (String, i32
         ]);
         if v != 0 {
             let _ = fs::remove_file(&new_file);
+            remove_push_index(&new_file);
             lineage_remove(dir, &new_id);
             if attempt < ATTEMPTS {
                 // A new human turn landing between assemble and verify fails the fidelity check;
@@ -5714,6 +5751,7 @@ pub fn continue_file(dir: &Path, latest: &str, o: &ContinueOpts) -> (String, i32
         let ntokens = calib.context_tokens(&na);
         if ntokens * 100 >= tokens * 95 {
             let _ = fs::remove_file(&new_file);
+            remove_push_index(&new_file);
             lineage_remove(dir, &new_id);
             eprintln!("continue: no meaningful reduction (~{tokens} → ~{ntokens}); keeping {latest}");
             return (latest, 0);
@@ -7152,57 +7190,6 @@ fn history_uuids(start: &[Value]) -> HashSet<String> {
     known
 }
 
-/// Query terms: whitespace-separated words, or "quoted phrases", lowercased.
-fn query_terms(q: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    let mut rest = q.trim();
-    while !rest.is_empty() {
-        if let Some(stripped) = rest.strip_prefix('"') {
-            let end = stripped.find('"').unwrap_or(stripped.len());
-            let t = stripped[..end].trim().to_lowercase();
-            if !t.is_empty() {
-                terms.push(t);
-            }
-            rest = stripped.get(end + 1..).unwrap_or("").trim_start();
-        } else {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let t = rest[..end].trim_matches(|c: char| c == ',' || c == ';').to_lowercase();
-            if t.len() >= 2 {
-                terms.push(t);
-            }
-            rest = rest[end..].trim_start();
-        }
-    }
-    terms.dedup();
-    terms
-}
-
-fn snippet_around(text: &str, lower: &str, term: &str, width: usize) -> String {
-    let at = lower.find(term).unwrap_or(0);
-    // Char boundaries on both sides; lower/text share byte offsets only for ASCII, so re-find a
-    // safe boundary in `text`.
-    let mut start = at.saturating_sub(width / 2);
-    while start > 0 && !text.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut end = (at + term.len() + width / 2).min(text.len());
-    while end < text.len() && !text.is_char_boundary(end) {
-        end += 1;
-    }
-    let body: String = text
-        .get(start..end)
-        .unwrap_or("")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        body,
-        if end < text.len() { "…" } else { "" }
-    )
-}
-
 fn record_kind(r: &Value) -> &'static str {
     if is_human_queued(r) {
         return "user (mid-turn)";
@@ -7233,143 +7220,6 @@ fn record_kind(r: &Value) -> &'static str {
     }
 }
 
-/// Search the originals of everything compaction took out of this session's view: records its
-/// summaries replaced, originals of masked records, and older generations' material. Records the
-/// session still shows verbatim are skipped — the model can already see them.
-pub fn recall_query(ctx: &RecallCtx, query: &str, session: Option<&str>, limit: usize) -> Result<String, String> {
-    let terms = query_terms(query);
-    if terms.is_empty() {
-        return Err("query is empty: pass words or \"a quoted phrase\" to search for.".into());
-    }
-    let start = match session.or(ctx.session.as_deref()) {
-        Some(s) => ctx
-            .session_file(s)
-            .ok_or_else(|| format!("no session {s:?} under {} or any sibling project dir", ctx.dir.display()))?,
-        None => {
-            return Err("this recall server does not know which session you are in, so it cannot tell \
-                        what compaction removed from it; pass session=<session id>."
-                .into())
-        }
-    };
-    let files = lineage_files(&start);
-    let start_records = load_jsonl_soft(&start)?;
-    // The text the session already shows is not a search result.
-    let visible: HashSet<String> = start_records
-        .iter()
-        .filter(|r| text_visible(r))
-        .filter_map(rec_uuid)
-        .map(str::to_string)
-        .collect();
-    let known = history_uuids(&start_records);
-    let mut seen: HashSet<String> = HashSet::new();
-    // (terms matched, occurrences, file order, record) — ranked below.
-    let mut hits: Vec<(usize, usize, usize, String, Value)> = Vec::new();
-    let mut searched = 0usize;
-    for (fi, f) in files.iter().enumerate() {
-        let Ok(records) = load_jsonl_soft(f) else { continue };
-        let sid = stem_of(f);
-        for r in records {
-            let Some(u) = rec_uuid(&r).map(str::to_string) else { continue };
-            // Only this session's own history: an ancestor file also holds turns written after
-            // the twin was cut, and a branch's parent holds turns after the branch point.
-            if !known.contains(&u) {
-                continue;
-            }
-            if !is_ground(&r) || truthy(&r, "recompactPreamble") || truthy(&r, "recompactLedger") {
-                continue;
-            }
-            if visible.contains(&u) || !seen.insert(u.clone()) {
-                continue;
-            }
-            if rec_type(&r) == "attachment" && !is_human_queued(&r) {
-                continue;
-            }
-            searched += 1;
-            let text = if is_human_queued(&r) {
-                human_queued_text(&r)
-            } else {
-                payload_of(std::slice::from_ref(&r)).text
-            };
-            if text.is_empty() {
-                continue;
-            }
-            let lower = text.to_lowercase();
-            let matched = terms.iter().filter(|t| lower.contains(t.as_str())).count();
-            if matched == 0 {
-                continue;
-            }
-            let occ: usize = terms.iter().map(|t| lower.matches(t.as_str()).count().min(5)).sum();
-            hits.push((matched, occ, fi, sid.clone(), r));
-        }
-    }
-    if hits.is_empty() {
-        return Ok(format!(
-            "no match for {query:?} among {searched} record(s) compaction removed from view (searched {} transcript(s) of this session's lineage). \
-             Try fewer or different words; exact identifiers work best.",
-            files.len()
-        ));
-    }
-    // All terms first, then more occurrences, then nearer generations, then newer records.
-    hits.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then(b.1.cmp(&a.1))
-            .then(a.2.cmp(&b.2))
-            .then_with(|| {
-                let ta = a.4.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-                let tb = b.4.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-                tb.cmp(ta)
-            })
-    });
-    let total = hits.len();
-    let rarest = terms
-        .iter()
-        .min_by_key(|t| hits.iter().filter(|h| {
-            let tx = payload_of(std::slice::from_ref(&h.4)).text.to_lowercase();
-            tx.contains(t.as_str())
-        }).count())
-        .cloned()
-        .unwrap_or_default();
-    let mut out = format!(
-        "{total} match(es) for {query:?} in what compaction removed ({} transcript(s) searched){}:\n",
-        files.len(),
-        if total > limit { format!("; best {limit} shown") } else { String::new() }
-    );
-    for (matched, _, _, sid, r) in hits.into_iter().take(limit) {
-        let u = rec_uuid(&r).unwrap_or("????????");
-        let text = if is_human_queued(&r) {
-            human_queued_text(&r)
-        } else {
-            payload_of(std::slice::from_ref(&r)).text
-        };
-        let lower = text.to_lowercase();
-        let term = if lower.contains(rarest.as_str()) {
-            rarest.clone()
-        } else {
-            terms.iter().find(|t| lower.contains(t.as_str())).cloned().unwrap_or_default()
-        };
-        let ts = r
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .map(|t| t.get(..16).unwrap_or(t).replace('T', " "))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "- {} · {} · {} · session {}{}: {}\n",
-            u.get(..8).unwrap_or(u),
-            record_kind(&r),
-            ts,
-            short_id(&sid),
-            if matched < terms.len() { format!(" ({matched}/{} terms)", terms.len()) } else { String::new() },
-            snippet_around(&text, &lower, &term, 300)
-        ));
-        if out.chars().count() > RECALL_CHUNK_CHARS - 400 {
-            out.push_str("… (budget reached; narrow the query)\n");
-            break;
-        }
-    }
-    out.push_str("recall(selector=\"<id>\") returns any of these in full.");
-    Ok(out)
-}
-
 // ---------------------------------------------------------------------------------------------
 // MCP server: `recall` as a tool the model calls mid-inference.
 //
@@ -7381,10 +7231,13 @@ pub fn recall_query(ctx: &RecallCtx, query: &str, session: Option<&str>, limit: 
 /// What the client is told the tool is for. This reaches the model through `tools/list` without a
 /// skill load, so it has to teach the whole convention in a paragraph.
 const RECALL_DESC: &str = "Read back anything compaction removed from this session, verbatim. \
-Two ways in: (1) query — words or an exact identifier; searches the originals behind every \
-summary and elision marker in this session's history and returns matching snippets with ids. \
+Three ways in: (1) query — words or an exact identifier; searches the originals behind every \
+summary and elision marker in this session's history and returns the best matching snippets \
+with ids (rare words count most; no OR/AND syntax). \
 (2) selector — the id a marker or summary footer printed (\"[recompact: elided …; rehydrate \
-<id>]\", \"[recompact summary <key> · recall <id>]\"); returns that item in full. Use this before \
+<id>]\", \"[recompact summary <key> · recall <id>]\"); returns that item in full. \
+(3) file — a path or the end of one; lists every read, edit and write of that file in this \
+session's history, oldest first, with ids. Use this before \
 re-running a search, re-reading a file, or guessing at a detail a summary dropped: reading back \
 what the session already produced is cheaper and exact. Call with no arguments to list this \
 session's summaries.";
@@ -7609,6 +7462,12 @@ fn call_recall(ctx: &RecallCtx, args: &Value) -> Value {
         .unwrap_or(1)
         .max(1) as usize;
 
+    if let Some(f) = args.get("file").and_then(|v| v.as_str()).filter(|f| !f.trim().is_empty()) {
+        return match recall_file(ctx, f, session) {
+            Ok(t) => tool_text(t, false),
+            Err(e) => tool_text(e, true),
+        };
+    }
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
         return match recall_query(ctx, q, session, 12) {
             Ok(t) => tool_text(t, false),
@@ -7695,6 +7554,10 @@ fn tools_list() -> Value {
                 "selector": {
                     "type": "string",
                     "description": "An id a marker or footer printed (8+ hex characters, e.g. from \"recall 1a2b3c4d\" or \"rehydrate 1a2b3c4d\"); returns that item in full. Summary keys like \"12.3\" also work within one session."
+                },
+                "file": {
+                    "type": "string",
+                    "description": "A file path, or the end of one (src/x.rs): lists what happened to that file in this session's history — each read, edit and write, oldest first, with the id of each record."
                 },
                 "chunk": {
                     "type": "integer",
@@ -7836,6 +7699,9 @@ pub fn cmd_recall(args: &[String]) -> i32 {
     if let Some(q) = opts.get("query").and_then(|v| v.as_str()) {
         call["query"] = json!(q);
     }
+    if let Some(f) = opts.get("file").and_then(|v| v.as_str()) {
+        call["file"] = json!(f);
+    }
     if let Some(sel) = pos.first() {
         call["selector"] = json!(sel);
     }
@@ -7909,7 +7775,10 @@ pub fn cmd_hook(args: &[String]) -> i32 {
             }
             (out != json!({})).then_some(out)
         }
-        Some("user-prompt-submit") => on_prompt(&v),
+        // A prompt recompact handles itself never reaches the model; any other may name
+        // something compaction removed.
+        Some("user-prompt-submit") => on_prompt(&v).or_else(|| on_push_hook("UserPromptSubmit", &v)),
+        Some("pre-tool-use") => on_push_hook("PreToolUse", &v),
         Some("stop") => {
             let notice = v
                 .get("session_id")
