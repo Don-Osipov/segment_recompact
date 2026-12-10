@@ -118,6 +118,23 @@ fn parallel_results_join_one_row_and_lost_blocks_are_counted() {
 }
 
 #[test]
+fn an_earlier_brief_is_dropped_and_the_new_one_kept() {
+    let old = "Done.\n\nThis transcript was compacted by segment_recompact on 2026-12-10 15:44 UTC (generation 1). How to read it: ...";
+    let source = vec![
+        rec("user", &u(1), None, json!("go")),
+        rec("assistant", &u(2), Some(&u(1)), json!([{"type": "text", "text": old}])),
+        rec("user", &u(3), Some(&u(2)), json!("next")),
+    ];
+    let mut brief = rec("assistant", &u(4), Some(&u(3)), json!([{"type": "text", "text": "This transcript was compacted by segment_recompact on 2026-12-10 16:00 UTC (generation 2)."}]));
+    brief["recompactPreamble"] = json!(true);
+    let mut twin = source.clone();
+    twin.push(brief);
+    let (msgs, _) = twin_messages(&source, &twin, None);
+    assert_eq!(msgs[1]["text"], "Done.");
+    assert!(msgs[3]["text"].as_str().unwrap().contains("16:00 UTC"));
+}
+
+#[test]
 fn a_user_turn_the_engine_does_not_hold_is_built_not_kept() {
     let source = vec![rec("user", &u(1), None, json!("hello"))];
     let known: HashSet<String> = HashSet::new();

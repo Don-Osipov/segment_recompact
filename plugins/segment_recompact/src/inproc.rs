@@ -54,6 +54,21 @@ fn block_type(b: &Value) -> &str {
     b.get("type").and_then(|v| v.as_str()).unwrap_or("")
 }
 
+const BRIEF_HEAD: &str = "This transcript was compacted by segment_recompact";
+
+/// The text without an earlier compaction's orientation brief. A twin's brief record carries
+/// `recompactPreamble`, but once the engine holds it, it is a plain assistant row (joined to the
+/// reply before it), and the next compaction would carry it beside its own new brief.
+fn without_old_brief(text: &str) -> &str {
+    if text.starts_with(BRIEF_HEAD) {
+        return "";
+    }
+    match text.find(&format!("\n\n{BRIEF_HEAD}")) {
+        Some(i) => &text[..i],
+        None => text,
+    }
+}
+
 /// Turn a twin's records into the rows a `session.compact` hook hands back.
 ///
 /// `source` is the live transcript's active path, `twin` the assembled twin, `handles` the handles
@@ -99,10 +114,13 @@ pub fn twin_messages(
         let mut text: Vec<String> = Vec::new();
         let mut uses: Vec<Value> = Vec::new();
         let mut results: Vec<Value> = Vec::new();
+        let old_brief = kind == "assistant" && !truthy(r, "recompactPreamble");
         for b in &blocks {
             match block_type(b) {
                 "text" => {
-                    if let Some(t) = b.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+                    let t = b.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let t = if old_brief { without_old_brief(t).trim_end() } else { t };
+                    if !t.is_empty() {
                         text.push(t.to_string());
                     }
                 }
@@ -305,13 +323,21 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
     };
 
     // The engine asked for a compaction now: its trigger is the threshold. Without a target the
-    // twin aims at half the live size, capped at recompact's own threshold, so a `/compact` on a
-    // session below that threshold still makes it smaller.
+    // twin aims at half the conversation (the system prompt and tools stay), capped at
+    // recompact's own threshold, so a `/compact` below that threshold still makes it smaller.
+    // The engine also compacts in the middle of a long turn (`auto`), where keeping the last
+    // turn whole would keep nearly everything, so the verbatim tail gets a quarter.
     opts.insert("force".into(), Value::Bool(true));
+    let live: Vec<Value> = source.iter().filter(|r| !truthy(r, "recompactPreamble")).cloned().collect();
+    let calib = calibrate_lineage(&live);
+    let now = calib.current_tokens(&live);
+    let conversation = now.saturating_sub(calib.overhead);
     if !opts.contains_key("target") {
-        let live: Vec<Value> = source.iter().filter(|r| !truthy(r, "recompactPreamble")).cloned().collect();
-        let now = calibrate_lineage(&live).current_tokens(&live);
-        opts.insert("target".into(), Value::String((now / 2).min(DEFAULT_THRESHOLD).max(1).to_string()));
+        let target = (calib.overhead + conversation / 2).min(DEFAULT_THRESHOLD).max(1);
+        opts.insert("target".into(), Value::String(target.to_string()));
+    }
+    if !opts.contains_key("tail-budget") {
+        opts.insert("tail-budget".into(), Value::String((conversation / 4).max(2000).to_string()));
     }
     let o = continue_opts_from(&opts);
     let (twin_id, rc) = continue_file(&dir, &id, &o);

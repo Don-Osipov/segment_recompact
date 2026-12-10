@@ -6207,12 +6207,23 @@ pub fn recall_query(ctx: &RecallCtx, query: &str, session: Option<&str>, limit: 
     };
     let files = lineage_files(&start);
     let start_records = load_jsonl_soft(&start)?;
-    // The text the session already shows is not a search result.
-    let visible: HashSet<String> = start_records
+    // The text the session already shows is not a search result. Only the active path shows: a
+    // compaction in place (`session.compact`) leaves its originals before the boundary, in this
+    // same file.
+    let (active, _) = select_active(start_records.clone());
+    let visible: HashSet<String> = active
         .iter()
         .filter(|r| text_visible(r))
         .filter_map(rec_uuid)
         .map(str::to_string)
+        .collect();
+    // A compaction in place writes the rows it keeps again under new uuids; their originals
+    // before the boundary are still on screen.
+    let visible_text: HashSet<String> = active
+        .iter()
+        .filter(|r| text_visible(r) && matches!(rec_type(r), "user" | "assistant"))
+        .map(|r| payload_of(std::slice::from_ref(r)).text)
+        .filter(|t| !t.is_empty())
         .collect();
     let known = history_uuids(&start_records);
     let mut seen: HashSet<String> = HashSet::new();
@@ -6245,6 +6256,9 @@ pub fn recall_query(ctx: &RecallCtx, query: &str, session: Option<&str>, limit: 
                 payload_of(std::slice::from_ref(&r)).text
             };
             if text.is_empty() {
+                continue;
+            }
+            if visible_text.contains(&text) {
                 continue;
             }
             let lower = text.to_lowercase();
