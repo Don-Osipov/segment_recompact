@@ -735,13 +735,19 @@ pub fn session_start_context(input: &Value) -> Option<String> {
         }
     }
     if since.is_empty() {
-        lines.push(
-            "The final assistant message is the orientation note: read its \"State when compacted\" list before acting. \
-             Summaries and that list are a snapshot: re-check anything external (PRs, deploys, database rows, running jobs) \
-             before relying on it. For an exact detail a summary dropped, call the recall tool (query= to search, selector= for a marker) \
-             instead of re-running the work."
-                .to_string(),
-        );
+        // Telling every resumed session to re-check made it inspect instead of act: on real
+        // points the closing note cost 17.5 points of first-step agreement with the real session.
+        // Only time passing makes outside state stale, so the advice follows the idle time.
+        let stale = input
+            .get("seconds_since_last_response")
+            .and_then(|v| v.as_i64())
+            .or_else(|| assembled_at.map(|t| now_unix() - t))
+            .is_some_and(|s| s > 6 * 3600);
+        lines.push(if stale {
+            "The orientation note at the end of the transcript says where the work stood. Hours have passed since: before you rely on outside state the next step depends on (a PR, a deploy, a running job), look at it once. For an exact detail a summary dropped, call the recall tool (query= to search, selector= for a marker) instead of re-running the work.".to_string()
+        } else {
+            "The orientation note at the end of the transcript says where the work stood; carry on from there. For an exact detail a summary dropped, call the recall tool (query= to search, selector= for a marker) instead of re-running the work.".to_string()
+        });
         let last_pre = records[..pidx]
             .iter()
             .rev()
@@ -1630,13 +1636,12 @@ pub fn preamble_text(p: &PreambleInput) -> String {
          Lines beginning \"⟨carried⟩\" beneath a summary were copied mechanically from the original: files it changed, its errors verbatim, and identifiers later turns rely on{rooted}.\n\
          {MARKERS_RULE}\
          - Nothing is lost. The `recall` tool reads originals back: recall(query=\"words\") searches everything compaction removed; \
-         recall(selector=\"<id>\") returns one item verbatim. Use it before re-running a search or guessing at a detail. \
-         Without the tool, in a shell: `recompact recall --query \"words\"` or `recompact recall <id>`.\n",
+         recall(selector=\"<id>\") returns one item verbatim. When the next step needs an exact detail that is no longer shown, recall it rather than re-run the work. \
+         Without the tool, in a shell: `recompact recall --query \"words\"` or `recompact recall <id>`.\n\
+         - Compaction changed nothing outside this transcript. Carry on from where the work stood: take the next step the work calls for, not a check of what is already known.\n",
         head_resumed(&when, generation, &from)
     );
-    s.push_str(
-        "\nState when compacted (a snapshot; re-check anything external, such as PRs, deploys, database rows, or running jobs, before relying on it):\n",
-    );
+    s.push_str("\nState when compacted:\n");
     if let Some(snap) = p.snapshot {
         s.push_str(&format!(
             "- Working directory: {}\n",

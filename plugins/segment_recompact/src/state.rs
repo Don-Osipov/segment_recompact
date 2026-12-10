@@ -1540,7 +1540,7 @@ impl State {
             art.push(format!("- PRs, last state seen in the transcript: {}", shown.join(" · ")));
         }
         if !art.is_empty() {
-            sections.push(format!("Artifacts (each as of the time shown; check before relying on a state):\n{}", art.join("\n")));
+            sections.push(format!("Artifacts (each as of the time shown):\n{}", art.join("\n")));
         }
 
         // Live work.
@@ -1604,7 +1604,7 @@ impl State {
                 .map(|t| format!("{} {} \"{}\" (launched {})", t.kind, t.id, clip(&t.desc, 80), short_time(t.launched)))
                 .collect();
             live.push(format!(
-                "Launched, never reported an end, and silent for over {}h by the cut (probably gone: a restart or a lost notice; check before relying on one): {}{}.",
+                "Launched, never reported an end, and silent for over {}h by the cut (probably gone: a restart or a lost notice): {}{}.",
                 SILENT_SECS / 3600,
                 shown.join("; "),
                 if silent.len() > 8 { format!("; +{} more", silent.len() - 8) } else { String::new() }
@@ -1652,8 +1652,7 @@ impl State {
                 .filter_map(|k| self.listed.get(*k).map(|t| format!("{k} at {}", short_time(*t))))
                 .collect();
             sections.push(format!(
-                "Live work at the cut, as data (last known from the transcript, not checked since{}). \
-                 Act on it directly; one call checks it if you need to (TaskList for shells and monitors, ListAgents for helpers, CronList for schedules).\n{}",
+                "Live work at the cut, as data (as the transcript last saw it{}). Act on it directly: a helper's id is what SendMessage takes.\n{}",
                 if listed.is_empty() { String::new() } else { format!("; last listed: {}", listed.join(", ")) },
                 live.join("\n")
             ));
