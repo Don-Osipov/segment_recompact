@@ -128,7 +128,7 @@ fn results_the_model_has_not_read_go_back_whole() {
     twin[2] = rec("user", &u(3), Some(&u(2)), json!([{"type": "tool_result", "tool_use_id": "r1", "content": "[recompact: elided 13 chars]"}]));
     let (mut msgs, _) = twin_messages(&source, &twin, None);
     assert_eq!(msgs[2]["toolResults"][0]["text"], "[recompact: elided 13 chars]");
-    restore_unseen_results(&source, &mut msgs);
+    restore_unseen_results(&source, &mut msgs, usize::MAX);
     assert_eq!(msgs[2]["toolResults"][0]["text"], "THE FILE TEXT");
 }
 
@@ -177,7 +177,7 @@ fn unseen_results_before_the_brief_row_go_back_whole() {
     twin.push(brief);
     let (mut msgs, _) = twin_messages(&source, &twin, None);
     assert_eq!(msgs.len(), 4);
-    restore_unseen_results(&source, &mut msgs);
+    restore_unseen_results(&source, &mut msgs, usize::MAX);
     assert_eq!(msgs[2]["toolResults"][0]["text"], "THE FILE TEXT");
     check_messages(&msgs, &[u(1)]).unwrap();
 }

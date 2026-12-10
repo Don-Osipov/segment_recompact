@@ -35,7 +35,14 @@ const READ_CHUNK = 3 * 1024 * 1024
 const TYPED = ['/recompact', '/segment-recompact:recompact']
 
 type Row = { role: string; handle?: string; toolResults?: unknown[] }
-type Answer = { messages?: unknown[]; skip?: string; twin?: string; generation?: number }
+type Answer = { messages?: unknown[]; skip?: string; defer?: boolean; twin?: string; generation?: number }
+
+// Within the last 15% of the window (Claude Code's overflow, or its threshold that close): a
+// compaction there is never declined. The binary's `at_window_end` is the same rule.
+async function atWindowEnd($: any): Promise<boolean> {
+  const { context } = await $.session.usage()
+  return (context.tokens ?? 0) * 100 >= context.window * 85
+}
 
 async function home($: any): Promise<string> {
   return (await $.env.get('RECOMPACT_HOME')) ?? `${(await $.env.get('HOME')) ?? ''}/.claude/recompact`
@@ -73,12 +80,14 @@ async function report($: any, interactive: boolean, disabled?: string): Promise<
   const id = await $.session.id()
   const { transcriptPath } = await $.session.info()
   const { version } = await $.session.version()
+  const { context } = await $.session.usage()
   const answer = await callBinary($, 'inproc-start', {
     session_id: id,
     transcript_path: transcriptPath,
     version,
     interactive,
     disabled,
+    window: context.window,
     ...(await engineAuto($)),
   })
   return answer?.active === true
@@ -142,6 +151,8 @@ export const register: Register = on => {
   let turnEnded = false
   // A `/recompact` typed while a turn ran: compact when the session next goes idle.
   let pending = false
+  // Why this turn's `auto` compaction was declined (see `defer` in src/inproc.rs).
+  let deferred: string | undefined
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -173,8 +184,17 @@ export const register: Register = on => {
       active = await report($, interactive, off)
       if (!active) return next(e)
     }
+    // Declined once inside this turn: decline again without building, until the turn ends.
+    if (e.trigger === 'auto' && deferred !== undefined && !(await atWindowEnd($))) return { skip: deferred }
     const stem = `${await home($)}/inproc/work/${id}-${Date.now()}-${seq++}`
     const answer = await buildTwin($, e, stem)
+    if (answer?.defer === true && e.trigger === 'auto') {
+      // Inside a turn no twin got far enough under the threshold without hiding the turn's
+      // recent output; installed, Claude Code would compact again a step later. The next turn
+      // boundary compacts instead (Claude Code's threshold fires again before its first request).
+      deferred = answer.skip ?? 'recompact: compacts at the next turn boundary'
+      return { skip: deferred }
+    }
     if (answer?.messages === undefined) {
       const why = answer?.skip ?? 'no twin'
       // recompact's own call (the mark, /recompact) is not worth a summary by the engine;
@@ -206,7 +226,10 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) turnEnded = true
+    if (e.agentId === undefined) {
+      turnEnded = true
+      deferred = undefined
+    }
     return next(e)
   })
 

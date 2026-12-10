@@ -37,7 +37,7 @@ pub use brief::*;
 pub use eval::{cmd_eval, EVAL_USAGE};
 pub use gateway::*;
 pub use inproc::{
-    active_for, active_with, ascii_json, at_window_end, check_messages, claude_may_load_modules, cmd_inproc_twin,
+    active_for, active_with, ascii_json, at_window_end, build_plan, check_messages, inside_a_turn, claude_may_load_modules, cmd_inproc_twin,
     locate_stored_twin, on_inproc_due, wait_active,
     on_inproc_start, path_report, pid_state_path, process_started, queue, restore_unseen_results,
     session_state_path, stored_twins, twin_messages, twin_store, update_session, InprocStats,
