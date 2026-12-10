@@ -2073,7 +2073,10 @@ fn shorten_notices(text: &str, sel: &str) -> String {
             out.push_str(block);
             continue;
         };
-        out.push_str(&block[..cut]);
+        // The output file is a temp path the resumed session cannot read (its output is recalled
+        // by id instead); Claude Code matches an end notice on its task id and status.
+        let header: Vec<&str> = block[..cut].split('\n').filter(|l| !l.starts_with("<output-file>")).collect();
+        out.push_str(&header.join("\n"));
         if let Some(result) = tag(block, "result") {
             let n = result.chars().count();
             if n <= NOTICE_RESULT_KEEP {
@@ -2137,8 +2140,11 @@ fn drop_orphan_ends(out: &mut Vec<Value>, positions: &[usize]) {
     }
     let skip: HashSet<usize> = positions.iter().copied().collect();
     let mut hay = String::new();
+    // Only the conversation itself names a task: a summary, its carried lines or another notice
+    // that mentions the id do not, and counting them kept every end notice of a long session
+    // forever (145 notices, 58k tokens, in a real chain).
     for (i, r) in out.iter().enumerate() {
-        if skip.contains(&i) {
+        if skip.contains(&i) || truthy(r, "recompactSynthetic") || task_notice_text(r).is_some() {
             continue;
         }
         for k in ["message", "attachment", "toolUseResult"] {
@@ -3405,6 +3411,9 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                             continue;
                         }
                         if task_ends.contains(&i) {
+                            // Carried beside earlier summaries: kept while anything still names
+                            // the task, like an end notice beneath a summary.
+                            summarized_ends.push(out.len());
                             out.push(task_end_form(&records[i]));
                         } else {
                             let notice = task_notice_text(&records[i]).is_some();
