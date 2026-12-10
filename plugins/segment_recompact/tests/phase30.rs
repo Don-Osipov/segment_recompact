@@ -308,6 +308,29 @@ fn exact_copies_of_a_summary_collapse_to_one() {
     );
 }
 
+/// A task's end notice kept beneath a summary is carried with it next cycle, never summarized alone.
+#[test]
+fn a_kept_end_notice_is_never_summarized_alone() {
+    let s = "t";
+    let notice = |uuid: &str, parent: &str| -> Value {
+        json!({
+            "type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": s,
+            "timestamp": "2026-12-10T00:00:05.000Z", "userType": "external", "isSidechain": false,
+            "message": {"role": "user", "content": "<task-notification>\n<task-id>b123</task-id>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"}
+        })
+    };
+    let recs = vec![
+        user("u1", None, "go", s),
+        synthetic("s1", "u1", "unit one", "/x", &["a"], s),
+        notice("n1", "s1"),
+        synthetic("s2", "n1", "unit two", "/x", &["b"], s),
+    ];
+    let (_, segs) = segment(&recs);
+    let parts = split_parts(&recs, &segs[0], 20_000);
+    assert_eq!(parts, vec![vec![1, 2, 3]], "the notice stays with the summaries around it");
+    assert!(carried_only(&recs, &[2]), "a part of only an end notice is never summarized");
+}
+
 /// Summaries group by tier: four of tier 0 make one of tier 1, which then stays put while the
 /// next tier-0 group fills.
 #[test]

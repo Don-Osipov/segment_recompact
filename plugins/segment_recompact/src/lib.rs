@@ -858,6 +858,10 @@ fn is_transparent(r: &Value, loads: &mut HashSet<String>) -> bool {
     if is_human_queued(r) {
         return true;
     }
+    // A task's end notice, which a summary carries so a resume does not report the task stopped.
+    if task_notice_text(r).is_some_and(|t| notice_tasks(t).iter().any(|(_, s)| s.is_some())) {
+        return true;
+    }
     let calls = tool_load_calls(r);
     if !calls.is_empty() {
         loads.extend(calls.into_iter().map(str::to_string));
@@ -3397,8 +3401,14 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 Treatment::Verbatim if pinned && carried_only(&records, part) => {
                     // Emitted exactly as a summary of its part would carry it.
                     for &i in part {
-                        if keep_rec(i) {
-                            emit_trimmed(&mut out, &records[i], outside, false);
+                        if !keep_rec(i) {
+                            continue;
+                        }
+                        if task_ends.contains(&i) {
+                            out.push(task_end_form(&records[i]));
+                        } else {
+                            let notice = task_notice_text(&records[i]).is_some();
+                            emit_trimmed(&mut out, &records[i], outside, notice);
                         }
                     }
                 }
