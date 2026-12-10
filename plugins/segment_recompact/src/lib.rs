@@ -20,6 +20,7 @@ mod anchor;
 mod brief;
 mod eval;
 mod gateway;
+mod inproc;
 mod launcher;
 mod statusline;
 mod term;
@@ -28,6 +29,7 @@ pub use anchor::*;
 pub use brief::*;
 pub use eval::{cmd_eval, EVAL_USAGE};
 pub use gateway::*;
+pub use inproc::{ascii_json, check_messages, cmd_inproc_twin, twin_messages, InprocStats};
 pub use launcher::*;
 pub use statusline::{
     cmd_statusline, render_progress, status_line, with_statusline, without_statusline, wrapped_command,
@@ -64,7 +66,10 @@ queued for turn end under `shell`; otherwise compacts now and\n                 
 prints the resume command)\n  \
 recompact prewarm   <session> [--target T]  (summarize ahead into the cache)\n  \
 recompact job-handoff <job dir> <claude pid>  (a background job's in-place\n                      \
-handoff; its hooks start it)\n  recompact gateway   [--port P] --upstream URL  (compaction in place for\n                      desktop app sessions: answers Claude Code's own compaction\n                      request with the twin; `gateway install|uninstall|status`)\n  \
+handoff; its hooks start it)\n  \
+recompact inproc-twin <session.jsonl> [--handles F] [--out F]  (the twin as the\n                      \
+rows a session.compact hooks module hands Claude Code; the\n                      \
+plugin's hooks/inproc.ts calls it)\nrecompact gateway   [--port P] --upstream URL  (compaction in place for\n                      desktop app sessions: answers Claude Code's own compaction\n                      request with the twin; `gateway install|uninstall|status`)\n  \
 recompact install   (make interactive `claude` run through `shell`, turn on plugin\n                      \
 auto-update; `uninstall` undoes the shell part)\n  \
 recompact update    (newest plugin version, binary, and setup, then `doctor`)\n  \
@@ -328,6 +333,35 @@ fn reattach_parallel_results(records: &[Value], on_path: &mut HashSet<usize>) {
             })
             .unwrap_or_default()
     };
+    // The mirror case (seen on 2.1.341): the conversation goes on from the first call's result,
+    // and the batch's later call records, chained off the first, hang off the path with their
+    // results. A call record is part of its parent's batch when both are pieces of one response
+    // (the same message id); put those back first, then their results below.
+    let msg_id = |r: &Value| r.pointer("/message/id").and_then(|v| v.as_str()).map(String::from);
+    let mut by_uuid: HashMap<&str, usize> = HashMap::new();
+    for (i, r) in records.iter().enumerate() {
+        if let Some(u) = rec_uuid(r) {
+            by_uuid.insert(u, i);
+        }
+    }
+    loop {
+        let mut added = false;
+        for (i, r) in records.iter().enumerate() {
+            if on_path.contains(&i) || rec_type(r) != "assistant" || ids(r, "tool_use", "id").is_empty() {
+                continue;
+            }
+            let Some(&p) = r.get("parentUuid").and_then(|v| v.as_str()).and_then(|p| by_uuid.get(p)) else {
+                continue;
+            };
+            if on_path.contains(&p) && rec_type(&records[p]) == "assistant" && msg_id(r).is_some() && msg_id(r) == msg_id(&records[p]) {
+                on_path.insert(i);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     let mut path_uuids: HashSet<String> = HashSet::new();
     let mut calls: HashSet<String> = HashSet::new();
     let mut answered: HashSet<String> = HashSet::new();
