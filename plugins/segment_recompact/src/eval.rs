@@ -598,6 +598,11 @@ pub(crate) struct Arm {
     pub(crate) samples: usize,
     /// `--probe`: also ask for the files changed and the last check's result.
     pub(crate) probe: bool,
+    /// `--twin-bin PATH`: build the twin with another recompact build (a candidate branch), by
+    /// its `continue` command, instead of this one's code.
+    pub(crate) twin_bin: Option<PathBuf>,
+    /// The options passed on to that build's `continue`.
+    pub(crate) twin_args: Vec<String>,
     /// `--mode steps`: the step replay (see `replay.rs`) instead of the first-action resume.
     pub(crate) steps: Option<crate::replay::StepOpts>,
 }
@@ -652,6 +657,19 @@ fn eval_run(args: &[String]) -> i32 {
         copts,
         model: opt_str(&opts, "model").unwrap_or(default_model).to_string(),
         steps,
+        twin_bin: opt_str(&opts, "twin-bin").map(PathBuf::from),
+        twin_args: {
+            let mut a = vec!["--threshold".to_string(), "0".into(), "--force".into()];
+            a.push("--target".into());
+            a.push(opt_size(&opts, "target", DEFAULT_THRESHOLD).to_string());
+            if opts.contains_key("mask") {
+                a.push("--mask".into());
+            } else {
+                a.push("--summarize-with".into());
+                a.push(opt_str(&opts, "summarize-with").unwrap_or("haiku").to_string());
+            }
+            a
+        },
         tier0: opts.contains_key("tier0"),
         save_to: opt_str(&opts, "save-to").map(PathBuf::from),
         // One by default: a later sample reuses the first one's cached prompt only when both
@@ -831,6 +849,33 @@ pub(crate) fn arm_cache(arm: &Arm, origin_dir: Option<&str>) -> Option<PathBuf> 
     Some(path)
 }
 
+/// Build a twin with another recompact binary: `BIN continue <prefix file> <args>` in the scratch
+/// project, with this process's RECOMPACT_HOME. Its stdout's last line is the twin's id.
+fn external_twin(bin: &Path, args: &[String], scratch: &Scratch, prefix_id: &str) -> (String, i32) {
+    let file = scratch.project.join(format!("{prefix_id}.jsonl"));
+    let out = Command::new(bin)
+        .current_dir(&scratch.cwd)
+        .arg("continue")
+        .arg(&file)
+        .args(args)
+        .env("RECOMPACT_EVAL", "1")
+        .env_remove("RECOMPACT_SHELL")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let id = text.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or(prefix_id).to_string();
+            (id, o.status.code().unwrap_or(1))
+        }
+        Err(e) => {
+            eprintln!("eval: cannot run {}: {e}", bin.display());
+            (prefix_id.to_string(), 1)
+        }
+    }
+}
+
 /// Write the prefix into the scratch project and build the arm's session from it: the prefix
 /// itself (`--original`) or its twin. Returns (prefix id, context session id).
 fn arm_session(p: &Value, arm: &Arm, scratch: &Scratch, prefix: &[Value]) -> Result<(String, String), String> {
@@ -844,7 +889,10 @@ fn arm_session(p: &Value, arm: &Arm, scratch: &Scratch, prefix: &[Value]) -> Res
         if let Some(c) = &cache {
             let _ = fs::copy(c, &local);
         }
-        let (twin, rc) = continue_file(&scratch.project, &prefix_id, &arm.copts);
+        let (twin, rc) = match &arm.twin_bin {
+            Some(bin) => external_twin(bin, &arm.twin_args, &scratch, &prefix_id),
+            None => continue_file(&scratch.project, &prefix_id, &arm.copts),
+        };
         if let (Some(c), Some(fresh)) = (
             &cache,
             fs::read_to_string(&local).ok().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok()),
