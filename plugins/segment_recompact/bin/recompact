@@ -114,5 +114,17 @@ fi
 if fetch || build; then
   run "$cached" "$@"
 fi
+# No binary for this version yet: its release may still be building after the plugin updated, or
+# the machine is offline. Run the newest binary already here; with none, `claude` still starts.
+prev="$(ls -t "$home"/bin/recompact-*-"$target" 2>/dev/null | head -n 1)"
+if [ -n "$prev" ] && [ -x "$prev" ]; then
+  echo "recompact: no binary for v$version yet; using $(basename "$prev")" >&2
+  run "$prev" "$@"
+fi
+if [ "${1:-}" = shell ]; then
+  shift
+  echo "recompact: no binary for v$version yet; starting claude without recompact" >&2
+  exec claude "$@"
+fi
 echo "recompact: no binary for $target v$version (download failed and cargo is not installed)" >&2
 exit 127
