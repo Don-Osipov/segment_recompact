@@ -138,23 +138,23 @@ fn state_root() -> PathBuf {
     home().join(".claude").join("recompact").join("shell")
 }
 
-fn read_json(p: &Path) -> Option<Value> {
+pub(crate) fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
 }
 
 /// Write-then-rename, so a reader never sees half a file.
-fn write_json(p: &Path, v: &Value) {
+pub(crate) fn write_json(p: &Path, v: &Value) {
     let tmp = p.with_extension(format!("tmp{}", std::process::id()));
     if fs::write(&tmp, v.to_string()).is_ok() {
         let _ = fs::rename(&tmp, p);
     }
 }
 
-fn get_u(v: &Value, k: &str) -> Option<usize> {
+pub(crate) fn get_u(v: &Value, k: &str) -> Option<usize> {
     v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize)
 }
 
-fn get_s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(crate) fn get_s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(|x| x.as_str())
 }
 
@@ -214,7 +214,7 @@ impl Shell {
     /// Is the calling process (a hook, or a command the agent ran) inside the launcher's own
     /// claude, rather than a claude started from within it that inherited the variable? Claude
     /// Code sets `CLAUDE_PID` to its own pid for hooks and tools; a nested claude sets its own.
-    fn is_own_claude(&self) -> bool {
+    pub(crate) fn is_own_claude(&self) -> bool {
         let child = self.child();
         if child == 0 {
             return false;
@@ -323,23 +323,37 @@ pub fn job_shell(job: &Job, pid: u32) -> Shell {
         prune_job_states(job);
         let _ = fs::create_dir_all(&dir);
     }
-    let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-    let copts = continue_opts(&serde_json::Map::new(), Some("haiku"));
-    let mut config = json!({
-        "job": job.short, "job_dir": job.dir, "child": pid, "inplace": true,
-        "at": env_usize("RECOMPACT_AT"), "checkpoint_at": env_usize("RECOMPACT_CHECKPOINT_AT"),
-        "auto": std::env::var("RECOMPACT_AUTO").ok().map(|v| v != "0"),
-        "summarize": copts.summarize.is_some(),
-        "summarize_with": copts.summarize.as_ref().map(|c| c.model.clone()),
-        "target": copts.target,
-        "launch_model": job_origin(job).launch_model,
-    });
+    let mut config = env_config();
+    for (k, v) in [
+        ("job", json!(job.short)),
+        ("job_dir", json!(job.dir)),
+        ("child", json!(pid)),
+        ("inplace", json!(true)),
+        ("launch_model", json!(job_origin(job).launch_model)),
+    ] {
+        config[k] = v;
+    }
     if let Some(Value::Object(saved)) = read_json(&dir.join("config.json")) {
         for (k, v) in saved {
             config[k] = v;
         }
     }
     Shell { dir, config }
+}
+
+/// The compaction settings a claude gets from its environment when no launcher passed it its
+/// own: `RECOMPACT_AT`, `RECOMPACT_CHECKPOINT_AT`, `RECOMPACT_AUTO`, `RECOMPACT_SUMMARIZE_WITH`
+/// (haiku unless set; `mask` for none) and `RECOMPACT_TARGET`.
+pub(crate) fn env_config() -> Value {
+    let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| parse_size(&s).or_else(|| s.parse().ok()));
+    let copts = continue_opts(&serde_json::Map::new(), Some("haiku"));
+    json!({
+        "at": env_usize("RECOMPACT_AT"), "checkpoint_at": env_usize("RECOMPACT_CHECKPOINT_AT"),
+        "auto": std::env::var("RECOMPACT_AUTO").ok().map(|v| v != "0"),
+        "summarize": copts.summarize.is_some(),
+        "summarize_with": copts.summarize.as_ref().map(|c| c.model.clone()),
+        "target": copts.target,
+    })
 }
 
 /// Dropped from a job's restart flags: the restart picks the session, model and effort itself,
@@ -545,7 +559,7 @@ pub fn default_at_for(model: &str, live: usize) -> usize {
     default_at(window_for(model, live))
 }
 
-fn default_checkpoint(at: usize, window: usize) -> usize {
+pub(crate) fn default_checkpoint(at: usize, window: usize) -> usize {
     if window >= 1_000_000 {
         at + 150_000
     } else {
@@ -559,11 +573,11 @@ pub fn default_target(at: usize) -> usize {
 }
 
 /// A twin must get this far under the trigger before the next automatic handoff can fire.
-fn rearm_for(twin_estimate: usize, at: usize) -> usize {
+pub(crate) fn rearm_for(twin_estimate: usize, at: usize) -> usize {
     (twin_estimate + (at / 4).max(40_000)).max(at)
 }
 
-fn fmt_k(t: usize) -> String {
+pub(crate) fn fmt_k(t: usize) -> String {
     if t >= 10_000 {
         format!("{}k", (t + 500) / 1000)
     } else {
@@ -573,14 +587,14 @@ fn fmt_k(t: usize) -> String {
 
 // ------------------------------------------------------------------------------------ hooks
 
-fn hook_session(input: &Value) -> Option<&str> {
+pub(crate) fn hook_session(input: &Value) -> Option<&str> {
     get_s(input, "session_id")
 }
 
 /// The session's transcript. The hook's `transcript_path` can name a file that does not exist:
 /// `claude --worktree <name> --resume <id>` reports the worktree's project folder while the
 /// session is still written in the folder it started in.
-fn hook_transcript(input: &Value) -> Option<PathBuf> {
+pub(crate) fn hook_transcript(input: &Value) -> Option<PathBuf> {
     let given = get_s(input, "transcript_path").map(PathBuf::from);
     if given.as_ref().is_some_and(|p| p.exists()) {
         return given;
@@ -1445,6 +1459,15 @@ pub fn on_prompt_in(shell: Option<Shell>, input: &Value) -> Option<Value> {
     if !is_bare_recompact(prompt) {
         return None;
     }
+    // In a claude that compacts in place, the hooks module takes a typed /recompact before this
+    // hook sees it. One that reaches here (typed while a turn ran, say) is queued for the module,
+    // which compacts when the session next goes idle.
+    if let Some(session) = hook_session(input) {
+        if crate::inproc::active_for(Some(session)).is_some() {
+            crate::inproc::queue(session, "manual", false);
+            return Some(block("recompact · compacts in place when this turn ends"));
+        }
+    }
     let shell = shell?;
     let session = hook_session(input)?;
     track_job(&shell, input);
@@ -1481,25 +1504,43 @@ fn nudged_at(shell: &Shell, session: &str) -> Option<usize> {
 
 /// (trigger, checkpoint, target) for the session's current model and size.
 fn thresholds(shell: &Shell, session: &str, model: &str, live: usize) -> (usize, usize, usize) {
+    let start = shell.session().and_then(|s| get_u(&s, "start_tokens"));
+    thresholds_from(&shell.config, start, session, model, live)
+}
+
+/// The size mark itself: the session's own `/recompact on <size>`, else the config's, else the
+/// default for the window.
+pub(crate) fn mark_from(config: &Value, session: &str, model: &str, live: usize) -> usize {
+    let model = if model.is_empty() { get_s(config, "launch_model").unwrap_or("") } else { model };
+    user_at(Some(session))
+        .or_else(|| get_u(config, "at"))
+        .unwrap_or_else(|| default_at(window_for(model, live)))
+}
+
+/// `thresholds` for a config (a launcher's, a job's, or the environment's) and the size the
+/// session had when it opened.
+pub(crate) fn thresholds_from(
+    config: &Value,
+    start_tokens: Option<usize>,
+    session: &str,
+    model: &str,
+    live: usize,
+) -> (usize, usize, usize) {
     let model = if model.is_empty() {
-        get_s(&shell.config, "launch_model").unwrap_or("")
+        get_s(config, "launch_model").unwrap_or("")
     } else {
         model
     };
     let window = window_for(model, live);
-    let at = user_at(Some(session))
-        .or_else(|| get_u(&shell.config, "at"))
-        .unwrap_or_else(|| default_at(window));
+    let at = mark_from(config, session, model, live);
     let checkpoint =
-        get_u(&shell.config, "checkpoint_at").unwrap_or_else(|| default_checkpoint(at, window));
-    let target = get_u(&shell.config, "target").unwrap_or_else(|| default_target(at));
+        get_u(config, "checkpoint_at").unwrap_or_else(|| default_checkpoint(at, window));
+    let target = get_u(config, "target").unwrap_or_else(|| default_target(at));
     // After a handoff that could not get far below the trigger, wait for real growth before the
     // next one instead of compacting every turn. Likewise a session that was already over the
     // size when it opened: the user chose to resume it as it is.
-    let rearm = get_u(&shell.config, "rearm").unwrap_or(0);
-    let opened = shell
-        .session()
-        .and_then(|s| get_u(&s, "start_tokens"))
+    let rearm = get_u(config, "rearm").unwrap_or(0);
+    let opened = start_tokens
         .filter(|&t| t >= at)
         .map(|t| t + (at / 4).max(100_000))
         .unwrap_or(0);
@@ -1524,8 +1565,13 @@ pub fn on_pre_compact_in(shell: Option<Shell>, input: &Value) -> Option<String> 
     if input.get("trigger").and_then(|t| t.as_str()) != Some("auto") {
         return None;
     }
-    let shell = shell?;
     let session = hook_session(input)?;
+    // The hooks module answers this compaction in place; a PreCompact that runs at all is the
+    // engine compacting after the module stood aside, which must not be blocked.
+    if crate::inproc::active_for(Some(session)).is_some() {
+        return None;
+    }
+    let shell = shell?;
     if !shell.tracks(session) || !auto_on(&shell.config, Some(session)) {
         return None;
     }
@@ -1554,6 +1600,11 @@ pub fn on_stop_in(shell: Option<Shell>, input: &Value) -> Option<Value> {
     }
     let session = hook_session(input)?;
     let transcript = hook_transcript(input)?;
+    // The hooks module compacts this session in place when it goes idle: no handoff request, no
+    // restart, nothing to wait for.
+    if let Some(rec) = crate::inproc::active_for(Some(session)) {
+        return crate::inproc::on_stop(&rec, session, &transcript);
+    }
     let Some(shell) = shell else {
         return suggest(session, &transcript);
     };
@@ -1652,6 +1703,9 @@ pub fn on_post_tool_use_in(shell: Option<Shell>, input: &Value) -> Option<Value>
     if get_s(input, "agent_id").is_some_and(|a| !a.is_empty()) {
         return None;
     }
+    if let Some(rec) = hook_session(input).and_then(|s| crate::inproc::active_for(Some(s))) {
+        return crate::inproc::on_post_tool_use(&rec, input);
+    }
     let shell = shell?;
     let session = hook_session(input)?;
     track_job(&shell, input);
@@ -1725,7 +1779,29 @@ fn prewarm_running(marker: &Path) -> Option<u32> {
 }
 
 fn maybe_prewarm(shell: &Shell, session: &str, transcript: &Path, live: usize, target: usize) {
-    let marker = shell.dir.join("prewarm.json");
+    prewarm_in(
+        &shell.dir.join("prewarm.json"),
+        get_s(&shell.config, "summarize_with"),
+        session,
+        transcript,
+        live,
+        target,
+        false,
+    );
+}
+
+/// Start a background prewarm for `session` unless one runs or ran within the last 60k tokens;
+/// `marker` records it.
+pub(crate) fn prewarm_in(
+    marker: &Path,
+    summarize_with: Option<&str>,
+    session: &str,
+    transcript: &Path,
+    live: usize,
+    target: usize,
+    in_place: bool,
+) {
+    let marker = marker.to_path_buf();
     if prewarm_running(&marker).is_some() {
         return;
     }
@@ -1744,8 +1820,11 @@ fn maybe_prewarm(shell: &Shell, session: &str, transcript: &Path, live: usize, t
         .arg(transcript)
         .arg("--target")
         .arg(target.to_string());
-    if let Some(m) = get_s(&shell.config, "summarize_with") {
+    if let Some(m) = summarize_with {
         cmd.arg("--summarize-with").arg(m);
+    }
+    if in_place {
+        cmd.arg("--in-place");
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1828,6 +1907,12 @@ pub fn cmd_prewarm(args: &[String]) -> i32 {
         .into_iter()
         .filter(|r| !truthy(r, "recompactPreamble"))
         .collect();
+    // For a session that compacts in place, cut the units as the hook will (its tail budget):
+    // a unit cut differently has another content hash, and its summary would not be found.
+    if opts.contains_key("in-place") && o.tail_budget.is_none() {
+        let conversation = calib.current_tokens(&active).saturating_sub(calib.overhead);
+        o.tail_budget = Some(crate::inproc::in_place_tail_budget(conversation).to_string());
+    }
     if let Some(cfg) = o.summarize.clone() {
         let failed = summarize_for_plan(
             &active,
@@ -1893,6 +1978,16 @@ pub fn cmd_handoff(args: &[String]) -> i32 {
         return 2;
     };
     let kick = opts.contains_key("continue-after");
+    if crate::inproc::active_for(Some(&session)).is_some() {
+        crate::inproc::queue(&session, "agent", kick);
+        println!(
+            "Handoff queued. When this turn ends, recompact compacts session {} in place: same \
+process, same session id, background work keeps running{}.",
+            short_id(&session),
+            if kick { ", and the session is then told to continue the work" } else { "" }
+        );
+        return 0;
+    }
     if served_by_gateway() {
         println!(
             "In the desktop app, recompact compacts through its gateway: type /compact, or let the \
@@ -3069,6 +3164,7 @@ fn supervise_in_place(
     let pid = ip.pid;
     let req_path = ip.state.join("request.json");
     let mut job: Option<Handoff> = None;
+    let mut in_place_seen: (Option<String>, Instant, bool) = (None, Instant::now(), false);
     loop {
         p.tick();
         match poll_child(pid) {
@@ -3099,10 +3195,17 @@ fn supervise_in_place(
         if job.is_none() && p.holding() && tracked.is_some() {
             p.release();
         }
+        // A claude whose hooks module compacts in place does every compaction itself: the
+        // launcher types nothing and restarts nothing for that session. Checked every 2 s.
+        if tracked != in_place_seen.0 || in_place_seen.1.elapsed() > Duration::from_secs(2) {
+            let on = tracked.as_deref().is_some_and(|s| crate::inproc::active_for(Some(s)).is_some());
+            in_place_seen = (tracked.clone(), Instant::now(), on);
+        }
+        let module_switches = in_place_seen.2;
         // A bare `/recompact` typed into the terminal never reaches claude: blocking it in a hook
         // would show as an error. The hook still handles it when it arrives another way.
-        p.intercept(if tracked.is_some() { TYPED } else { &[] });
-        if p.take_typed().is_some() && job.is_none() {
+        p.intercept(if tracked.is_some() && !module_switches { TYPED } else { &[] });
+        if p.take_typed().is_some() && job.is_none() && !module_switches {
             if let Some(req) = tracked.and_then(|s| typed_request(ip.state, &s)) {
                 job = start_handoff(ip, req);
             }
@@ -3111,7 +3214,10 @@ fn supervise_in_place(
             if let Some(req) = read_json(&req_path).filter(|r| r.get("ready") == Some(&json!(true)))
             {
                 let _ = fs::remove_file(&req_path);
-                job = start_handoff(ip, req);
+                let session = get_s(&req, "session").map(String::from);
+                if !session.is_some_and(|s| crate::inproc::active_for(Some(&s)).is_some()) {
+                    job = start_handoff(ip, req);
+                }
             }
         }
         if let Some(h) = job.as_mut() {
@@ -3228,6 +3334,11 @@ fn supervise(pid: u32, state: &Path) -> (i32, Option<Value>) {
         // A Ctrl-C that reached the launcher while claude ran is claude's business.
         CANCEL.store(false, Ordering::SeqCst);
         if let Some(req) = read_json(&req_path).filter(|r| r.get("ready") == Some(&json!(true))) {
+            // A session the hooks module compacts in place is never stopped for a handoff.
+            if get_s(&req, "session").is_some_and(|s| crate::inproc::active_for(Some(s)).is_some()) {
+                let _ = fs::remove_file(&req_path);
+                continue;
+            }
             send_signal(pid, SIGTERM);
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
@@ -4203,7 +4314,7 @@ old setup until restarted. Check with `recompact doctor`; undo with `recompact u
 
 /// A desktop app Code session on a computer that runs the gateway: its compaction (`/compact`, or
 /// Claude Code's own auto-compaction) is recompact's, in place.
-fn served_by_gateway() -> bool {
+pub(crate) fn served_by_gateway() -> bool {
     std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| e.starts_with("claude-desktop"))
         && crate::gateway_installed()
 }
@@ -4278,6 +4389,12 @@ pub fn setup_notice(input: &Value) -> Option<String> {
     }
     let _ = fs::create_dir_all(recompact_home());
     write_json(&mark, &json!({"at": now}));
+    // A claude that compacts in place needs no launcher. Its hooks module records that at session
+    // start, which can finish a moment after this hook starts, so wait for it briefly: at most
+    // once a day, and only where a notice would be shown.
+    if crate::inproc::wait_active(hook_session(input), Duration::from_millis(1500)) {
+        return None;
+    }
     Some(gap)
 }
 
@@ -4418,9 +4535,14 @@ pub fn doctor_report(home: &Path, rc: Option<&Path>) -> (Vec<String>, bool) {
         }
         None => lines.push("note  shell is not zsh or bash: see `recompact install`".into()),
     }
-    if std::env::var("CLAUDE_CODE_SESSION_ID").is_ok() {
+    lines.push(crate::inproc::doctor_default_line());
+    if let Ok(session) = std::env::var("CLAUDE_CODE_SESSION_ID") {
         let shell = Shell::from_env().filter(|s| s.is_own_claude());
+        let session = own_session().unwrap_or(session);
+        let (in_place, why) = crate::inproc::path_report(Some(&session));
+        lines.push(format!("{}  this claude session: {why}", if in_place { "ok  " } else { "note" }));
         lines.push(match (shell.as_ref().map(Shell::job), Job::from_env()) {
+            _ if in_place => "ok    the launcher, background job and gateway paths stand aside for it".into(),
             (Some(Some(short)), _) => format!(
                 "ok    this claude session is background job {short}: it compacts in place through \
 `claude attach`"
@@ -4609,11 +4731,11 @@ pub fn auto_for(config: &Value, session: Option<&str>) -> (bool, AutoSource) {
     )
 }
 
-fn auto_on(config: &Value, session: Option<&str>) -> bool {
+pub(crate) fn auto_on(config: &Value, session: Option<&str>) -> bool {
     auto_for(config, session).0
 }
 
-fn user_at(session: Option<&str>) -> Option<usize> {
+pub(crate) fn user_at(session: Option<&str>) -> Option<usize> {
     session
         .and_then(|id| get_u(&session_setting(id), "at"))
         .or_else(|| get_u(&user_settings(), "at"))
@@ -4749,7 +4871,14 @@ to checkpoint first. /recompact off turns it off.",
             fmt_k(at)
         ),
     };
-    if on && !managed {
+    let (in_place, path) = match session {
+        Some(_) => crate::inproc::path_report(session),
+        None => (false, String::new()),
+    };
+    if cmd == "status" && session.is_some() {
+        text.push_str(&format!(" Path: this session {path}."));
+    }
+    if on && !managed && !in_place {
         match Job::from_env() {
             Some(job) => {
                 text.push(' ');

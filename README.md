@@ -73,6 +73,31 @@ terminal and use claude as always:
   `/recompact status` shows where it stands, and `/recompact default on` makes it the default for
   new sessions. They answer instantly, without a model turn.
 
+### The switch in place (Claude Code with hooks modules)
+
+Where Claude Code loads plugin hooks modules (2.1.335 and later; seen working on 2.1.335 to 2.1.341),
+every compaction recompact makes goes into the running Claude Code process. The plugin's module
+(`hooks/inproc.ts`) answers Claude Code's own `session.compact` with recompact's twin. Nothing
+restarts: the session keeps its id, and its background shells, monitors, subagents and crons keep
+running; a helper started before the compaction still answers SendMessage after it.
+
+- `/recompact` typed: compacts at once, with no model turn (or when the running turn ends).
+- `/compact`, and Claude Code's own auto-compaction (its threshold, and the overflow at the end of
+  the window): answered with the twin. At the end of the window it takes the summaries the prewarm
+  already wrote and masks the rest, in well under a second; elsewhere it summarizes what the cache
+  lacks.
+- The size mark (`/recompact on 600k`, `RECOMPACT_AT`, else 500k; 140k on Haiku 4.5): checked each time
+  the session goes idle after a turn, also with Claude Code's `autoCompactEnabled` off. A long
+  autonomous turn is asked to reach a checkpoint, is compacted when it ends, and is told to continue.
+- From halfway to the mark (or to Claude Code's own threshold, when its auto-compaction is on), the
+  summaries are written ahead in the background (the prewarm), so a compaction finds them ready.
+- The launcher's handoff, its typed `/recompact`, the PreCompact block and the gateway stand aside for
+  such a session. `/recompact status` and `recompact doctor` say which path a session takes and why.
+- A compaction record (the twin) is kept in `~/.claude/recompact/twins/`, not in the project folder,
+  so `/resume` does not list it. Recall reads it, and the originals stay in the session's own file.
+- `RECOMPACT_INPROC=0` turns it off. On a Claude Code without hooks modules, or one that refuses the
+  module, nothing changes: the launcher path above runs as before.
+
 Anything removed stays readable through the `recall` tool. `claude -p`, subcommands, and flags the
 launcher does not recognize run plain claude. New versions install themselves when claude starts
 (the plugin's auto-update); the first run of each version downloads its binary from GitHub, so it
@@ -106,6 +131,9 @@ a shell file that defines `claude` itself. Editors do not go through the shell, 
 compacts and prints a resume command instead. The Claude desktop app has its own way in: see below.
 
 ### The Claude desktop app
+
+Where the desktop app's Claude Code loads the plugin's hooks module, its sessions switch in place
+as above and the gateway stands aside for them. For an app that does not:
 
 The desktop app runs Claude Code itself, so the launcher cannot switch its sessions, and a restart
 would end their background work. `recompact gateway` compacts them in place instead. It sits between

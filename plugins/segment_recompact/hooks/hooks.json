@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"$RECOMPACT_SHELL$CLAUDE_JOB_DIR\" ] && \"${CLAUDE_PLUGIN_ROOT}/bin/recompact\" hook post-tool-use 2>/dev/null || true",
+            "command": "{ [ -n \"$RECOMPACT_SHELL$CLAUDE_JOB_DIR\" ] || [ -e \"${RECOMPACT_HOME:-$HOME/.claude/recompact}/inproc/pids/$CLAUDE_PID.json\" ]; } && \"${CLAUDE_PLUGIN_ROOT}/bin/recompact\" hook post-tool-use 2>/dev/null || true",
             "timeout": 5
           }
         ]

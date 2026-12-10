@@ -266,7 +266,7 @@ fn mask_mode_elides_bulk_keeps_errors_and_structure() {
     );
     let text = fs::read_to_string(&out).unwrap();
     assert!(!text.contains(&big), "bulk result must be elided");
-    assert!(text.contains("elided 5000-char result"));
+    assert!(text.contains("this 5000-char output in full"), "the marker says the output existed whole");
     assert!(text.contains("error[E0308]"), "error text stays verbatim");
     assert!(text.contains("\\\"ok\\\"") || text.contains("ok"), "short results stay verbatim");
     assert!(!text.contains(&"y".repeat(6000)), "oversized tool_use input truncated");

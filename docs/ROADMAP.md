@@ -314,3 +314,45 @@ Next:
   33% last 20 messages only, 28% no history. Retest r = 0.80. A 5-point paired difference needs ~68
   points at two samples per arm (first action: ~200). About $1.2-1.5 per arm per point.
 - [ ] Haiku against Sonnet as the summarizer, once that score exists.
+
+## v1.15 (2026-12): the switch in place by default
+
+The restart path (SIGTERM, resume, a PTY switch, `claude attach`, the gateway) stopped helpers,
+shells and crons in real sessions, and 73 of 182 resumed twins could not message a helper started
+before the switch. Claude Code's hooks modules let recompact answer `session.compact` with its twin
+inside the running process instead.
+
+- [x] **Default on where it works.** The plugin's module reports at session start
+      (`recompact hook inproc-start`): one record per claude process (`inproc/pids/<pid>.json`,
+      found from `CLAUDE_PID`) and one per session. A record whose process ended, or whose pid now
+      names another process (start time differs), counts for nothing. `RECOMPACT_INPROC=0` turns it
+      off; a Claude Code that does not load the module writes no record, and nothing changes.
+- [x] **One switch at a time.** For an in-place session the Stop hook requests no handoff, the
+      PreCompact hook blocks nothing and prints no gateway marker, the launcher neither intercepts a
+      typed `/recompact` nor acts on a request, and `recompact handoff` queues for the module.
+- [x] **Triggers.** A typed `/recompact` is dropped at `prompt.submit` (the engine refuses a
+      compaction from that hook) and compacted at the next idle. `/compact` and the engine's `auto`
+      are answered with the twin; within the last 15% of the window (the overflow) it builds from
+      the cache only (`--cache-only`), elsewhere it summarizes misses: masking a long turn's results
+      mid-turn made the model read them again until Claude Code stopped compacting as thrashing.
+      The mark is judged by the binary at each idle (`inproc-due`), with the
+      engine's auto-compaction off too; a long turn is asked to checkpoint unless the engine's own
+      threshold comes first, and the module sends the continue prompt after the compaction.
+- [x] **Prewarm cuts units as the hook does.** In-place twins keep a quarter of the conversation as
+      the verbatim tail; the prewarm now uses the same tail budget, or its summaries miss (measured:
+      15.7 s in the hook with two misses, 0.32 s aligned).
+- [x] **Wording.** Markers say the output existed in full, was read, and is out of view only to save
+      space; the in-place brief is a reminder row of its own, not text appended to the model's last
+      reply. Scratch check (neutral question, no tools): haiku disowned its correct answers 5 of 6
+      times before, 1 of 6 after; sonnet 3 of 3 before, 1 of 3 after.
+- [x] **Twins out of `/resume`.** In-place twins live in `twins/<project>/` with an index; recall
+      searches there, and the originals stay above the compact boundary in the live file (archived).
+- [x] **Status.** `/recompact status` and `recompact doctor` name the path a session takes and why.
+
+Open:
+- [ ] Push recall in place: the push index belongs to the twin, and the session's own hooks do not
+      read it.
+- [ ] Subagent compactions (`agentId`) still go to the engine.
+- [ ] The floor version: 2.1.335 is the oldest build seen switching; 2.1.300 loads the module but
+      lacks a call.
+- [ ] Hosts not run: the desktop app's Code tab, VS Code, background jobs.

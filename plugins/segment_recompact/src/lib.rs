@@ -20,7 +20,7 @@ mod anchor;
 mod brief;
 mod eval;
 mod gateway;
-mod inproc;
+pub(crate) mod inproc;
 mod launcher;
 mod push;
 mod rank;
@@ -36,7 +36,12 @@ pub use anchor::*;
 pub use brief::*;
 pub use eval::{cmd_eval, EVAL_USAGE};
 pub use gateway::*;
-pub use inproc::{ascii_json, check_messages, cmd_inproc_twin, restore_unseen_results, twin_messages, InprocStats};
+pub use inproc::{
+    active_for, active_with, ascii_json, at_window_end, check_messages, claude_may_load_modules, cmd_inproc_twin,
+    locate_stored_twin, on_inproc_due, wait_active,
+    on_inproc_start, path_report, pid_state_path, process_started, queue, restore_unseen_results,
+    session_state_path, stored_twins, twin_messages, twin_store, update_session, InprocStats,
+};
 pub use launcher::*;
 pub use statusline::{
     cmd_statusline, render_progress, status_line, with_statusline, without_statusline, wrapped_command,
@@ -1144,12 +1149,30 @@ pub fn parse_jsonl(buf: &str) -> Result<Vec<Value>, String> {
             continue;
         }
         match serde_json::from_str::<Value>(line) {
-            Ok(v) => out.push(v),
+            Ok(mut v) => {
+                if line.contains("<system-reminder>\\nThis transcript was compacted by segment_recompact") {
+                    mark_in_place_brief(&mut v);
+                }
+                out.push(v)
+            }
             Err(_) if Some(n) == last => {}
             Err(e) => return Err(format!("line {} is not valid JSON: {e}", n + 1)),
         }
     }
     Ok(out)
+}
+
+/// How an in-place compaction's brief opens, as Claude Code stores it: a user row the hooks
+/// module built, so without recompact's own fields.
+pub const IN_PLACE_BRIEF_OPENING: &str = "<system-reminder>\nThis transcript was compacted by segment_recompact";
+
+/// Read an in-place brief as what it is: an earlier compaction's preamble (dropped by the next
+/// twin, the start of the current generation), not a turn the human typed.
+fn mark_in_place_brief(r: &mut Value) {
+    if rec_type(r) == "user" && first_text(r).is_some_and(|t| t.starts_with(IN_PLACE_BRIEF_OPENING)) {
+        r["recompactPreamble"] = Value::Bool(true);
+        r["isMeta"] = Value::Bool(true);
+    }
 }
 
 /// Estimated chars a base64 image block contributes to context. The API bills an image by its
@@ -1268,6 +1291,8 @@ pub fn parse_opts(args: &[String]) -> (Vec<String>, Map<String, Value>) {
         "probes",
         "dry",
         "raw",
+        "in-place",
+        "cache-only",
     ];
     let mut positional = Vec::new();
     let mut opts = Map::new();
@@ -2151,9 +2176,7 @@ fn shorten_notices(text: &str, sel: &str) -> String {
                     .chars()
                     .take(MASK_PREVIEW_CHARS)
                     .collect();
-                out.push_str(&format!(
-                    "\n<result>[recompact: elided {n}-char result, begins \"{head}…\"; rehydrate {sel} to recover it]</result>"
-                ));
+                out.push_str(&format!("\n<result>{}</result>", elided_result_marker(n, &head, "", sel)));
             }
         }
         if block.ends_with("</task-notification>") {
@@ -2162,6 +2185,17 @@ fn shorten_notices(text: &str, sel: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The marker that stands where a bulky tool result was. It must not read as what the tool
+/// returned: a model in a session compacted in place once took "[recompact: elided 62241-char
+/// result …]" for a Read that "returned only a recompact notice" and retracted correct answers.
+/// So it says that the output existed in full, was read, and is out of view only to save space.
+/// Parsers key on its opening (`[recompact: elided `), `; names ` and `; rehydrate `.
+pub fn elided_result_marker(chars: usize, head: &str, names: &str, sel: &str) -> String {
+    format!(
+        "[recompact: elided from view to save space. The tool returned this {chars}-char output in full and it was read then, so answers drawn from it stand; it began \"{head}…\"{names}; rehydrate {sel} to recover it]"
+    )
 }
 
 /// The marker for a notice that is not its task's last: which task, its status, the first words of
@@ -2302,7 +2336,7 @@ pub fn mask_record(r: &Value) -> Masked {
                             .collect();
                         let names = marker_names(&text, &head);
                         let names = if names.is_empty() { String::new() } else { format!("; names {names}") };
-                        format!("[recompact: elided {chars}-char result, begins \"{head}…\"{names}; rehydrate {sel} to recover it]")
+                        elided_result_marker(chars, &head, &names, &sel)
                     };
                     if let Some(obj) = b.as_object_mut() {
                         obj.insert("content".into(), Value::String(replacement));
@@ -5395,6 +5429,9 @@ pub struct ContinueOpts {
     pub target: Option<usize>,
     /// `--force`: compact even when under the threshold (an explicit request).
     pub force: bool,
+    /// `--cache-only`: summaries come from the cache alone (what a prewarm wrote); a unit with
+    /// none is masked, so no model request is made. For a compaction that must be fast.
+    pub cache_only: bool,
 }
 
 impl ContinueOpts {
@@ -5422,6 +5459,7 @@ pub fn continue_opts_from(opts: &Map<String, Value>) -> ContinueOpts {
             .and_then(|v| v.as_str())
             .and_then(|s| s.parse().ok()),
         force: opts.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
+        cache_only: opts.get("cache-only").is_some_and(|v| v.as_bool() != Some(false)),
     }
 }
 
@@ -5583,8 +5621,9 @@ pub fn summarize_for_plan(
         if work.is_empty() {
             break;
         }
-        if round == ROUNDS {
-            // Out of rounds: whatever is still unwritten is masked instead.
+        if round == ROUNDS || o.cache_only {
+            // Out of rounds (or no model calls allowed): whatever is still unwritten is masked
+            // instead.
             failed.extend(work.iter().map(|(k, _, _)| u.key_hashes[k].clone()));
             break;
         }
@@ -6128,7 +6167,9 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
                 .ok()
                 .map(|h| PathBuf::from(h).join(".claude/projects"))
         })?;
-    newest_session_file(&root, session).or_else(|| locate_archived(session))
+    newest_session_file(&root, session)
+        .or_else(|| locate_archived(session))
+        .or_else(|| locate_stored_twin(session))
 }
 
 /// The newest `<session>.jsonl` in any project dir under `root`.
@@ -6965,6 +7006,11 @@ pub fn find_uuid_sessions(dir: &Path, sel: &str) -> (Vec<PathBuf>, Vec<String>) 
 /// other project dir under the same root.
 fn find_uuid_anywhere(ctx: &RecallCtx, sel: &str) -> (Vec<PathBuf>, Vec<String>) {
     let (found, distinct) = find_uuid_sessions(&ctx.dir, sel);
+    if !found.is_empty() {
+        return (found, distinct);
+    }
+    // In-place twins (their summaries' ids) are kept outside the project folder.
+    let (found, distinct) = find_uuid_sessions(&twin_store(&ctx.dir), sel);
     if !found.is_empty() {
         return (found, distinct);
     }
@@ -7837,6 +7883,10 @@ pub fn cmd_hook(args: &[String]) -> i32 {
             }
         }
         Some("post-tool-use") => on_post_tool_use(&v),
+        // The hooks module's calls (hooks/inproc.ts): its report at session start, and its
+        // question at idle.
+        Some("inproc-start") => Some(on_inproc_start(&v)),
+        Some("inproc-due") => Some(on_inproc_due(&v)),
         _ => None,
     };
     if let Some(o) = out {

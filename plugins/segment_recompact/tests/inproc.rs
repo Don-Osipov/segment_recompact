@@ -146,7 +146,40 @@ fn an_earlier_brief_is_dropped_and_the_new_one_kept() {
     twin.push(brief);
     let (msgs, _) = twin_messages(&source, &twin, None);
     assert_eq!(msgs[1]["text"], "Done.");
-    assert!(msgs[3]["text"].as_str().unwrap().contains("16:00 UTC"));
+    // The new brief is a reminder row of its own, after the last turn.
+    assert_eq!(msgs[3]["role"], "user");
+    let text = msgs[3]["text"].as_str().unwrap();
+    assert!(text.starts_with(IN_PLACE_BRIEF_OPENING) && text.contains("16:00 UTC") && text.ends_with("</system-reminder>"));
+}
+
+#[test]
+fn an_in_place_brief_in_the_live_file_is_a_preamble_not_a_human_turn() {
+    // What Claude Code wrote for the brief row of an earlier in-place compaction.
+    let row = rec("user", &u(9), Some(&u(8)), json!(format!("{IN_PLACE_BRIEF_OPENING} in place on 2026-12-10 17:02 UTC (generation 1)\n</system-reminder>")));
+    let typed = rec("user", &u(10), Some(&u(9)), json!("Quote: <system-reminder>\nThis transcript was compacted by segment_recompact"));
+    let parsed = parse_jsonl(&format!("{row}\n{typed}\n")).unwrap();
+    assert!(!is_genuine_user(&parsed[0]), "the brief is not the human's");
+    assert_eq!(parsed[0]["recompactPreamble"], true);
+    assert!(is_genuine_user(&parsed[1]), "a human quoting it mid-message is");
+}
+
+#[test]
+fn unseen_results_before_the_brief_row_go_back_whole() {
+    let source = vec![
+        rec("user", &u(1), None, json!("read it")),
+        rec("assistant", &u(2), Some(&u(1)), json!([{"type": "tool_use", "id": "r1", "name": "Read", "input": {}}])),
+        rec("user", &u(3), Some(&u(2)), json!([{"type": "tool_result", "tool_use_id": "r1", "content": "THE FILE TEXT"}])),
+    ];
+    let mut twin = source.clone();
+    twin[2] = rec("user", &u(3), Some(&u(2)), json!([{"type": "tool_result", "tool_use_id": "r1", "content": "[recompact: elided 13 chars]"}]));
+    let mut brief = rec("assistant", &u(4), Some(&u(3)), json!([{"type": "text", "text": "This transcript was compacted by segment_recompact in place."}]));
+    brief["recompactPreamble"] = json!(true);
+    twin.push(brief);
+    let (mut msgs, _) = twin_messages(&source, &twin, None);
+    assert_eq!(msgs.len(), 4);
+    restore_unseen_results(&source, &mut msgs);
+    assert_eq!(msgs[2]["toolResults"][0]["text"], "THE FILE TEXT");
+    check_messages(&msgs, &[u(1)]).unwrap();
 }
 
 #[test]
@@ -261,6 +294,10 @@ fn inproc_twin_answers_rows_for_every_engine_turn() {
         hfile.to_string_lossy().into_owned(),
         "--out".into(),
         out.to_string_lossy().into_owned(),
+        "--trigger".into(),
+        "manual".into(),
+        "--summarize-with".into(),
+        "mask".into(),
     ]);
     assert_eq!(rc, 0);
     let body = fs::read_to_string(&out).unwrap();
@@ -276,11 +313,56 @@ fn inproc_twin_answers_rows_for_every_engine_turn() {
     assert_eq!(kept, users.iter().map(String::as_str).collect::<Vec<_>>(), "every human turn by handle, in order");
     assert!(msgs.iter().any(|m| m["toolResults"].as_array().is_some_and(|a| a.iter().any(|r| r["text"].as_str().unwrap_or("").contains("[recompact")))), "a masked result carries its marker");
     check_messages(msgs, &users).unwrap();
-    // The twin stays on disk for recall, but is no successor of the session.
+    // The twin is kept for recall, but is no successor of the session, and is not a session in
+    // the project folder (where `/resume` would list it): it lives in recompact's store.
     let twin = answer["twin"].as_str().unwrap();
-    assert!(root.join(format!("{twin}.jsonl")).exists());
+    assert!(!root.join(format!("{twin}.jsonl")).exists(), "not in the project folder");
+    let stored = twin_store(&root).join(format!("{twin}.jsonl"));
+    assert!(stored.exists(), "in the store");
+    assert_eq!(stored_twins(&twin_store(&root), S), vec![twin.to_string()]);
+    assert_eq!(locate_session(None, twin), Some(stored.clone()));
     assert!(!fs::read_to_string(root.join(".recompact-lineage.json")).unwrap_or_default().contains(twin));
     assert!(body.len() < fs::metadata(&file).unwrap().len() as usize / 2, "the answer is smaller than the session");
+    assert_eq!(answer["generation"], 1);
+    // The brief speaks of the same session, still running, and of markers as output that
+    // existed in full.
+    let text: String = msgs.iter().filter_map(|m| m["text"].as_str()).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("compacted by segment_recompact in place"), "{text}");
+    assert!(text.contains("same Claude Code process"));
+    assert!(text.contains(&format!("This session: {S}.")));
+    assert!(!text.contains("You may be a fresh session"));
+    let marker = msgs
+        .iter()
+        .flat_map(|m| m["toolResults"].as_array().cloned().unwrap_or_default())
+        .filter_map(|r| r["text"].as_str().map(String::from))
+        .find(|t| t.starts_with("[recompact: elided"))
+        .unwrap();
+    assert!(marker.contains("elided from view to save space") && marker.contains("in full and it was read"), "{marker}");
+    // Recall resolves the marker's id to the original, which the live file still holds. (The
+    // fixture's uuids share their first 8 characters, so the full uuid the marker's id begins.)
+    let sel = marker.split("; rehydrate ").nth(1).unwrap().split(' ').next().unwrap();
+    let head = marker.split("it began \"").nth(1).unwrap().split(':').next().unwrap();
+    let original = session
+        .iter()
+        .find(|r| r["uuid"].as_str().unwrap().starts_with(sel) && r.to_string().contains(&format!("\"{head}:")))
+        .unwrap();
+    let got = recall_select(&root, original["uuid"].as_str().unwrap(), None).unwrap();
+    assert!(serde_json::to_string(&got.records).unwrap().contains("line of output that goes on"));
+    // A second compaction of the same session is generation 2.
+    let rc = cmd_inproc_twin(&[
+        file.to_string_lossy().into_owned(),
+        "--out".into(),
+        out.to_string_lossy().into_owned(),
+        "--summarize-with".into(),
+        "mask".into(),
+        "--target".into(),
+        "40000".into(),
+    ]);
+    assert_eq!(rc, 0);
+    let again: Value = serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    if again.get("messages").is_some() {
+        assert_eq!(again["generation"], 2);
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -426,6 +426,11 @@ pub fn precompact_marker(input: &Value) -> Option<String> {
         return None;
     }
     let session = input.get("session_id").and_then(|s| s.as_str())?;
+    // The hooks module switches this session in place; a PreCompact that runs is the engine's
+    // own compaction after the module stood aside, and the gateway stands aside with it.
+    if crate::inproc::active_for(Some(session)).is_some() {
+        return None;
+    }
     let transcript = input.get("transcript_path").and_then(|s| s.as_str())?;
     let marker = crate::uuid_v4().replace('-', "");
     let dir = recompact_home().join("gateway").join("pending");

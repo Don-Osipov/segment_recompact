@@ -1563,6 +1563,51 @@ pub struct PreambleInput<'a> {
     pub state: Option<String>,
 }
 
+/// The brief's markers rule. A model once read an elided result as "the tool returned only a
+/// notice" and took back correct answers, so the rule says plainly that the output existed in
+/// full and was read.
+const MARKERS_RULE: &str = "- A marker like \"[recompact: elided from view …; rehydrate <id>]\" stands where a tool result (or an old screenshot) was. The tool returned that output in full and it was read when it came back; it was removed from view only to save space. A marker is not what the tool returned: do not take back a finding or redo a step because of one. User turns are verbatim.\n";
+
+/// The brief's first sentence for a twin that a session is resumed into.
+fn head_resumed(when: &str, generation: u64, from: &str) -> String {
+    format!("This transcript was compacted by segment_recompact on {when} (generation {generation}{from}). You may be a fresh session resumed into it.")
+}
+
+/// The brief's first sentence for a twin installed in the running process (`session.compact`):
+/// the session keeps its id and everything it started.
+pub fn head_in_place(when: &str, generation: u64) -> String {
+    format!(
+        "This transcript was compacted by segment_recompact in place on {when} (generation {generation}): this is the same session, still running in the same Claude Code process. Background commands, monitors, subagents and scheduled prompts started before it are still running, and their notices still arrive here."
+    )
+}
+
+fn session_line_resumed(session: &str) -> String {
+    format!("\nThis session: {session}. If it grows large again: `recompact continue {session} --summarize-with haiku`.")
+}
+
+fn session_line_in_place(session: &str) -> String {
+    format!("\nThis session: {session}. If it grows large again, /recompact compacts it in place again.")
+}
+
+/// Turn the brief `preamble_text` wrote for a resumed twin into the brief of an in-place
+/// compaction of `session`, at `generation`.
+pub fn in_place_preamble(text: &str, session: &str, generation: u64) -> String {
+    let when = text
+        .strip_prefix("This transcript was compacted by segment_recompact on ")
+        .and_then(|t| t.split(" (generation ").next())
+        .unwrap_or("")
+        .to_string();
+    let mut out = match text.find("\n\n") {
+        Some(i) => format!("{}{}", head_in_place(&when, generation), &text[i..]),
+        None => text.to_string(),
+    };
+    if let Some(i) = out.find("\nThis session: ") {
+        let end = out[i + 1..].find('\n').map(|j| i + 1 + j).unwrap_or(out.len());
+        out.replace_range(i..end, &session_line_in_place(session));
+    }
+    out
+}
+
 /// The orientation note that closes every twin. Reading rules first (they never change), then
 /// the state brief, then the user's standing instructions — the last thing before the resumed
 /// model's own turn.
@@ -1579,14 +1624,15 @@ pub fn preamble_text(p: &PreambleInput) -> String {
         .map(|r| format!(" (relative paths are under `{r}`)"))
         .unwrap_or_default();
     let mut s = format!(
-        "This transcript was compacted by segment_recompact on {when} (generation {generation}{from}). You may be a fresh session resumed into it.\n\n\
+        "{}\n\n\
          How to read it:\n\
          - Past-tense assistant recaps are SUMMARIES of real turns; each ends \"[recompact summary <key> · recall <id>]\". \
          Lines beginning \"⟨carried⟩\" beneath a summary were copied mechanically from the original: files it changed, its errors verbatim, and identifiers later turns rely on{rooted}.\n\
-         - Markers like \"[recompact: elided …; rehydrate <id>]\" stand for removed payloads (bulky tool output, old screenshots). User turns are verbatim.\n\
+         {MARKERS_RULE}\
          - Nothing is lost. The `recall` tool reads originals back: recall(query=\"words\") searches everything compaction removed; \
          recall(selector=\"<id>\") returns one item verbatim. Use it before re-running a search or guessing at a detail. \
-         Without the tool, in a shell: `recompact recall --query \"words\"` or `recompact recall <id>`.\n"
+         Without the tool, in a shell: `recompact recall --query \"words\"` or `recompact recall <id>`.\n",
+        head_resumed(&when, generation, &from)
     );
     s.push_str(
         "\nState when compacted (a snapshot; re-check anything external, such as PRs, deploys, database rows, or running jobs, before relying on it):\n",
@@ -1611,10 +1657,7 @@ pub fn preamble_text(p: &PreambleInput) -> String {
             s.push_str(&format!("- {c}\n"));
         }
     }
-    s.push_str(&format!(
-        "\nThis session: {}. If it grows large again: `recompact continue {} --summarize-with haiku`.",
-        p.new_session, p.new_session
-    ));
+    s.push_str(&session_line_resumed(p.new_session));
     if let Some(block) = &p.state {
         s.push_str("\n\n");
         s.push_str(block);

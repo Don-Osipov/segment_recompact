@@ -40,6 +40,11 @@ with after a switch in place, so recall follows it to its newest compacted desce
 recompact handoff [--continue-after]
 ```
 
+- **In a session that compacts in place** (Claude Code loaded the plugin's hooks module; it prints
+  "Handoff queued … in place"), it queues the compaction: when this turn ends, the same Claude Code
+  process installs the compacted copy. Same session id; background shells, monitors, helpers and
+  crons keep running. Reply in one line and end your turn. A bare `/recompact` typed by the user
+  never reaches you there either.
 - **Under the launcher** (`RECOMPACT_SHELL` is set), it only queues the handoff: when this turn
   ends, the launcher stops claude, compacts the session, and resumes the twin in the same
   terminal. Reply in one line ("Compacting when this turn ends.") and end your turn. A bare
