@@ -869,6 +869,18 @@ trait Term {
     fn give_back(&mut self);
     fn type_resume(&mut self, twin: &str, transcript: &Path);
     fn type_prompt(&mut self, text: &str);
+    /// Background work is running that the request did not carry (a job's daemon lists it).
+    fn background_work(&self) -> bool {
+        false
+    }
+    /// A line for the user, where this claude can show one.
+    fn say(&self, s: &str);
+}
+
+/// Claude Code's hint when Esc meets text in the input box, as `plain_text` reads it: "Esc again
+/// to clear" (measured, CLI 2.1.293), "esc again to clear" (measured, CLI 2.1.341).
+fn draft_hint(drawn: &str) -> bool {
+    drawn.to_lowercase().contains("escagaintoclear")
 }
 
 /// Type `/resume <twin>` and Enter. Esc first closes a picker or dialog left open (at the prompt
@@ -933,6 +945,10 @@ impl Term for Own<'_> {
 
     fn type_prompt(&mut self, text: &str) {
         type_prompt_with(&|b| self.0.type_keys(b), text);
+    }
+
+    fn say(&self, s: &str) {
+        self.0.say(&color("36", &format!("recompact · {s}")));
     }
 }
 
@@ -1054,7 +1070,7 @@ impl Term for Attached<'_> {
         t.type_keys(b"\x1b");
         self.esc_at = Some(Instant::now());
         std::thread::sleep(Duration::from_millis(800));
-        if t.text_since(mark).contains("Escagaintoclear") {
+        if draft_hint(&t.text_since(mark)) {
             self.draft_at = Some(Instant::now());
             self.give_back();
             return Take::NotNow;
@@ -1088,6 +1104,18 @@ impl Term for Attached<'_> {
         if let Some(t) = self.term.as_ref() {
             type_prompt_with(&|b| t.type_keys(b), text);
         }
+    }
+
+    fn background_work(&self) -> bool {
+        self.job
+            .state()
+            .pointer("/inFlight/tasks")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    }
+
+    fn say(&self, s: &str) {
+        say(s);
     }
 }
 
@@ -2850,10 +2878,7 @@ fn step(h: &mut Handoff, ip: &mut InPlace, t: &mut dyn Term) -> Next {
             } else {
                 match t.take(&h.transcript) {
                     Take::NotNow => (Next::Wait, Some(Phase::Ready(r))),
-                    Take::Never => {
-                        progress_end(ip.state, None);
-                        (Next::Restart(r.twin, r.est), None)
-                    }
+                    Take::Never => (switch_failed(h, ip, t, r.twin, r.est), None),
                     Take::Yes if activity_after(&h.transcript, &r.covered) => {
                         // The session moved on while compacting: build again from where it is now.
                         t.give_back();
@@ -2920,13 +2945,36 @@ fn step(h: &mut Handoff, ip: &mut InPlace, t: &mut dyn Term) -> Next {
                 )
             } else {
                 let _ = fs::remove_file(ip.state.join("switch.json"));
-                progress_end(ip.state, None);
-                (Next::Restart(twin, est), None)
+                (switch_failed(h, ip, t, twin, est), None)
             }
         }
     };
     h.phase = phase;
     next
+}
+
+/// The switch did not take. A restart ends what the session runs in the background (commands,
+/// monitors, agents, scheduled prompts), and starting it again loses what each had done. So only
+/// a session with none restarts on the twin. Any other stays as it is: the twin is dropped and a
+/// later turn's end tries again. If the window fills first, Claude Code's own compaction runs in
+/// place (`on_pre_compact` lets it near the window's end).
+fn switch_failed(h: &Handoff, ip: &InPlace, t: &mut dyn Term, twin: String, est: usize) -> Next {
+    progress_end(ip.state, None);
+    let carried = |c: &Value| !carry_items(c).is_empty();
+    if carried(&h.req["carry"])
+        || carried(&carry_in(ip.state, Some(&h.session)))
+        || t.background_work()
+    {
+        t.give_back();
+        discard(&h.transcript, &twin);
+        t.say(
+            "the switch in place did not take. Background work is running, so this session stays \
+as it is; recompact tries again when a later turn ends",
+        );
+        Next::Done
+    } else {
+        Next::Restart(twin, est)
+    }
 }
 
 /// Claude now has the twin open: re-arm, continue the work if it was mid-task, report.

@@ -1,6 +1,7 @@
 //! Handoff in place: claude runs on the launcher's own terminal, compaction happens while it
 //! keeps running, and `/resume <twin>` typed at a pause switches it to the twin, so background
-//! work is never stopped. A switch that does not take falls back to the restart.
+//! work is never stopped. A switch that does not take falls back to the restart only when no
+//! background work is running.
 
 use std::fs;
 use std::io::Write;
@@ -389,13 +390,56 @@ fn a_twin_is_stale_once_the_session_adds_a_turn_after_its_last_carried_record() 
 /// What the stub writes the way claude's hooks would: the live session and a ready
 /// `/recompact` request while background work runs.
 fn hooks_say(t: &Path) -> String {
+    hooks_say_with(t, r#"{"command":"sleep 600","description":"long job"}"#)
+}
+
+/// The same, with these background commands running (JSON objects, comma-separated; none: "").
+fn hooks_say_with(t: &Path, tasks: &str) -> String {
     format!(
         r#"S="$RECOMPACT_SHELL"
 printf '{{"session":"{SESSION}","transcript":"{t}"}}' > "$S/session.json"
-printf '{{"session":"{SESSION}","transcript":"{t}","reason":"manual","force":true,"ready":true,"kick":false,"carry":{{"tasks":[{{"command":"sleep 600","description":"long job"}}],"crons":[]}}}}' > "$S/request.json"
+printf '{{"session":"{SESSION}","transcript":"{t}","reason":"manual","force":true,"ready":true,"kick":false,"carry":{{"tasks":[{tasks}],"crons":[]}}}}' > "$S/request.json"
 "#,
         t = t.display()
     )
+}
+
+/// The launcher on a claude that never opens the twin. It reads what is typed until it is
+/// stopped, or for `lives` seconds.
+fn run_on_a_claude_that_will_not_switch(dir: &Path, hooks: &str, lives: u32) {
+    let stub = write_stub(
+        dir,
+        "claude-stub.sh",
+        &format!(
+            r#"#!/bin/sh
+D="$(dirname "$0")"
+echo "spawn $*" >> "$D/spawns.log"
+[ "$(wc -l < "$D/spawns.log")" -eq 1 ] || exit 0
+{hooks}
+exec 3<&0
+( while IFS= read -r line <&3; do echo "got $line" >> "$D/typed.log"; done ) &
+trap 'exit 143' TERM
+sleep {lives} & wait $!
+"#
+        ),
+    );
+    let rc = cmd_shell(&s(&[
+        "--interactive",
+        "--no-jobs",
+        "--pty",
+        "--leader",
+        env!("CARGO_BIN_EXE_recompact"),
+        "--switch-timeout",
+        "1",
+        "--mask",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--state-root",
+        tmp_dir().to_str().unwrap(),
+        "--claude-bin",
+        &stub,
+    ]));
+    assert_eq!(rc, 0);
 }
 
 /// Claude, as far as the launcher can tell: it runs `meanwhile`, then reads what is typed into
@@ -497,44 +541,30 @@ fn a_turn_that_lands_while_compacting_is_in_the_twin_it_switches_to() {
 }
 
 #[test]
-fn a_switch_that_does_not_take_restarts_claude_on_the_twin() {
+fn a_switch_that_does_not_take_leaves_a_claude_with_background_work_running() {
     let dir = tmp_dir();
     let t = big_session(&dir, 20_000);
-    // This claude reads what is typed but never opens the twin, until it is stopped.
-    let stub = write_stub(
-        &dir,
-        "claude-stub.sh",
-        &format!(
-            r#"#!/bin/sh
-D="$(dirname "$0")"
-echo "spawn $*" >> "$D/spawns.log"
-[ "$(wc -l < "$D/spawns.log")" -eq 1 ] || exit 0
-{hooks}
-exec 3<&0
-( while IFS= read -r line <&3; do echo "got $line" >> "$D/typed.log"; done ) &
-trap 'exit 143' TERM
-sleep 60 & wait $!
-"#,
-            hooks = hooks_say(&t)
-        ),
+    run_on_a_claude_that_will_not_switch(&dir, &hooks_say(&t), 8);
+    let typed = fs::read_to_string(dir.join("typed.log")).unwrap();
+    assert_eq!(typed.matches("/resume ").count(), 2, "typed twice: {typed}");
+    let spawns = fs::read_to_string(dir.join("spawns.log")).unwrap();
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "claude was not restarted, so its background work kept running: {spawns}"
     );
-    let rc = cmd_shell(&s(&[
-        "--interactive",
-        "--no-jobs",
-        "--pty",
-        "--leader",
-        env!("CARGO_BIN_EXE_recompact"),
-        "--switch-timeout",
-        "1",
-        "--mask",
-        "--dir",
-        dir.to_str().unwrap(),
-        "--state-root",
-        tmp_dir().to_str().unwrap(),
-        "--claude-bin",
-        &stub,
-    ]));
-    assert_eq!(rc, 0);
+    assert_eq!(
+        lineage_latest(&dir, SESSION),
+        SESSION,
+        "the twin that was never opened is dropped"
+    );
+}
+
+#[test]
+fn a_switch_that_does_not_take_restarts_a_claude_without_background_work_on_the_twin() {
+    let dir = tmp_dir();
+    let t = big_session(&dir, 20_000);
+    run_on_a_claude_that_will_not_switch(&dir, &hooks_say_with(&t, ""), 60);
     let twin = lineage_latest(&dir, SESSION);
     assert_ne!(twin, SESSION);
     let typed = fs::read_to_string(dir.join("typed.log")).unwrap();
@@ -548,9 +578,8 @@ sleep 60 & wait $!
     assert_eq!(lines.len(), 2, "{spawns}");
     assert!(lines[1].contains(&format!("--resume {twin}")), "{spawns}");
     assert!(
-        lines[1].contains("Start again the ones that are still needed")
-            && lines[1].contains("sleep 600"),
-        "the restart stopped the background work, so it is restored: {spawns}"
+        !lines[1].contains("Start again"),
+        "nothing ran in the background, so there is nothing to start again: {spawns}"
     );
 }
 

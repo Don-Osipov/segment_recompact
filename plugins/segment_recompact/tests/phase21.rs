@@ -355,6 +355,9 @@ case "$1" in
         "$ESC")
           echo "esc" >> "$D/typed.log"
           if [ "{mode}" = draft ] && [ ! -e "$D/drafted" ]; then
+            touch "$D/drafted"; printf 'esc again to clear\r\n'
+          fi
+          if [ "{mode}" = draft293 ] && [ ! -e "$D/drafted" ]; then
             touch "$D/drafted"; printf 'Esc again to clear\r\n'
           fi;;
         "$CR")
@@ -392,11 +395,21 @@ exit 0
 
 /// A ready `/recompact` for the job, with background work running.
 fn ready_request(shell: &Shell, t: &Path, kick: bool) {
+    request_with(
+        shell,
+        t,
+        kick,
+        json!([{"command": "sleep 600", "description": "long job"}]),
+    );
+}
+
+/// A ready `/recompact` for the job, with these background commands running.
+fn request_with(shell: &Shell, t: &Path, kick: bool, tasks: Value) {
     fs::write(
         shell.dir.join("request.json"),
         json!({"session": SESSION, "transcript": t, "reason": "manual", "force": true,
                "ready": true, "kick": kick,
-               "carry": {"tasks": [{"command": "sleep 600", "description": "long job"}], "crons": []}})
+               "carry": {"tasks": tasks, "crons": []}})
         .to_string(),
     )
     .unwrap();
@@ -640,12 +653,22 @@ fn a_turn_that_runs_while_agents_run_holds_a_jobs_switch_until_it_ends() {
 
 #[test]
 fn a_draft_in_the_jobs_input_box_holds_the_switch_until_it_is_gone() {
+    draft_holds_the_switch("draft");
+}
+
+/// Claude Code wrote the hint with a capital E until some version after 2.1.293.
+#[test]
+fn a_draft_holds_the_switch_under_the_older_wording_of_the_hint() {
+    draft_holds_the_switch("draft293");
+}
+
+fn draft_holds_the_switch(mode: &str) {
     let dir = tmp_dir();
     let t = big_session(&dir, 20_000);
     let (job, job_dir) = job_folder(json!({}));
     let shell = job_state(&job, &t, json!({}));
     ready_request(&shell, &t, false);
-    let stub = claude_stub(&dir, &shell.dir, "draft");
+    let stub = claude_stub(&dir, &shell.dir, mode);
     assert_eq!(run_worker(&job_dir, &dir, &stub), 0);
     let twin = lineage_latest(&dir, SESSION);
     let typed = lines(dir.join("typed.log"));
@@ -668,14 +691,59 @@ fn a_draft_in_the_jobs_input_box_holds_the_switch_until_it_is_gone() {
 }
 
 #[test]
-fn a_job_that_will_not_switch_restarts_as_a_new_job_on_the_twin() {
+fn a_job_with_background_work_that_will_not_switch_is_left_running() {
+    for daemon_lists_it in [false, true] {
+        let dir = tmp_dir();
+        let t = big_session(&dir, 20_000);
+        let (job, job_dir) = job_folder(if daemon_lists_it {
+            json!({"tempo": "idle", "inFlight": {"tasks": 2, "kinds": ["local_agent"]}})
+        } else {
+            json!({})
+        });
+        let shell = job_state(&job, &t, json!({}));
+        if daemon_lists_it {
+            request_with(&shell, &t, false, json!([]));
+        } else {
+            ready_request(&shell, &t, false);
+        }
+        let stub = claude_stub(&dir, &shell.dir, "ignore");
+        assert_eq!(run_worker(&job_dir, &dir, &stub), 0);
+
+        let typed = lines(dir.join("typed.log"));
+        assert_eq!(
+            typed.iter().filter(|l| l.starts_with("got /resume ")).count(),
+            2,
+            "typed twice: {typed:?}"
+        );
+        assert!(
+            !dir.join("bg.log").exists() && !dir.join("stopped.log").exists(),
+            "no new job, and the old one is not stopped: its background work keeps running"
+        );
+        assert_eq!(
+            lineage_latest(&dir, SESSION),
+            SESSION,
+            "the twin that was never opened is dropped"
+        );
+        assert_eq!(
+            read(shell.dir.join("session.json")).unwrap()["session"],
+            SESSION
+        );
+        assert!(
+            !shell.dir.join("handoff.json").exists() && !shell.dir.join("switch.json").exists(),
+            "nothing is left under way, so a later turn's end can ask again"
+        );
+    }
+}
+
+#[test]
+fn a_job_without_background_work_that_will_not_switch_restarts_as_a_new_job_on_the_twin() {
     let dir = tmp_dir();
     let t = big_session(&dir, 20_000);
     let (job, job_dir) = job_folder(json!({"name": "fix the flaky test",
         "respawnFlags": ["--agent", "claude", "--model", "opus",
         "--permission-mode", "bypassPermissions", "the job's first prompt"]}));
     let shell = job_state(&job, &t, json!({}));
-    ready_request(&shell, &t, false);
+    request_with(&shell, &t, false, json!([]));
     let stub = claude_stub(&dir, &shell.dir, "ignore");
     assert_eq!(run_worker(&job_dir, &dir, &stub), 0);
 
@@ -710,8 +778,8 @@ fn a_job_that_will_not_switch_restarts_as_a_new_job_on_the_twin() {
         "not its first prompt again: {bg}"
     );
     assert!(
-        bg.contains("Start again the ones that are still needed") && bg.contains("sleep 600"),
-        "a new process ends the old one's background work, so the twin restarts it: {bg}"
+        !bg.contains("Start again"),
+        "nothing ran in the background, so the twin has nothing to start again: {bg}"
     );
     assert_eq!(
         lines(dir.join("stopped.log")),
