@@ -9,7 +9,7 @@ import type { Register } from 'claude-code'
 // launcher path (recompact shell) works as before. On a Claude Code that has no hooks modules
 // this file is never loaded.
 //
-// RECOMPACT_INPROC_AT=<tokens>   compact when a turn ends at or past this size (interactive only; the
+// RECOMPACT_INPROC_AT=<tokens>   compact when the session goes idle at or past this size (interactive; the
 //                                hook then answers its own `plugin` compaction)
 // RECOMPACT_INPROC_ARGS="..."    extra arguments for `recompact inproc-twin`
 //                                (for example `--summarize-with haiku --target 150000`)
@@ -22,6 +22,7 @@ export const register: Register = on => {
   let seq = 0
   let isCompacting = false
   let floor: number | undefined = 0
+  let turnEnded = false
 
   on('session.compact', async ($, e, next) => {
     if ((await $.env.get('RECOMPACT_INPROC')) !== '1') return next(e)
@@ -79,40 +80,43 @@ export const register: Register = on => {
   // The mark, judged when a turn of the main conversation ends. Only events every build with
   // hooks modules knows are hooked here: one name a build does not know refuses the whole module
   // (2.1.300 refused it over `session.state`), and the switch in place with it.
+  //
+  // The mark is judged when the session goes idle (`session.state`, which 2.1.300 does not
+  // know, so it is heard through the `session.*` glob and picked by `next.event`). The call must
+  // come from inside a hook: a `$.session.compact` made from a timer is the plugin's own code, and
+  // the engine then runs none of this plugin's hooks on it (re-entry), so the engine summarized.
+  // `$.session.compact` rejects while a turn runs, and in a headless (-p, SDK) session it is not
+  // available; there the engine's own threshold (`autoCompactWindow`, trigger `auto`) is the
+  // trigger.
   on('turn.complete', async ($, e, next) => {
-    const done = await next(e)
-    if (e.agentId !== undefined || isCompacting) return done
-    if ((await $.env.get('RECOMPACT_INPROC')) !== '1') return done
+    if (e.agentId === undefined) turnEnded = true
+    return next(e)
+  })
+
+  on('session.*', { status: 'idle' }, async ($, e, next) => {
+    const state = await next(e)
+    if (next.event !== 'session.state' || !turnEnded || isCompacting) return state
+    turnEnded = false
+    if ((await $.env.get('RECOMPACT_INPROC')) !== '1') return state
     const at = Number((await $.env.get('RECOMPACT_INPROC_AT')) ?? '')
-    if (!(at > 0)) return done
+    if (!(at > 0)) return state
     const { context } = await $.session.usage()
     const tokens = context.tokens ?? 0
     // The first size read after a compaction is its floor (the twin, the system prompt, one
     // turn). Where that floor is at or over the mark, compacting at every turn would gain
     // nothing, so the session must first grow by a tenth of the mark.
     if (floor === undefined) floor = tokens
-    if (tokens < Math.max(at, floor + at / 10)) return done
+    if (tokens < Math.max(at, floor + at / 10)) return state
     isCompacting = true
     floor = undefined
-    // `$.session.compact` rejects while a turn runs, and this one has not quite ended: try again
-    // a few times. In a headless (-p, SDK) session it is not available at all; there the engine's
-    // own threshold (`autoCompactWindow`, trigger `auto`) is the trigger.
-    const attempt = (left: number) =>
-      $.clock.after(1000, () => {
-        $.session
-          .compact({})
-          .then(r => {
-            isCompacting = false
-            if (r.skip !== undefined) $.ui.log(`recompact: compaction skipped: ${r.skip}`, { to: 'debug' })
-          })
-          .catch(err => {
-            const why = String(err)
-            if (left > 0 && !why.includes('headless')) return attempt(left - 1)
-            isCompacting = false
-            $.ui.log(`recompact: compaction did not start: ${why}`, { to: 'debug' })
-          })
-      })
-    attempt(5)
-    return done
-  })
+    try {
+      const r = await $.session.compact({})
+      if (r.skip !== undefined) $.ui.log(`recompact: compaction skipped: ${r.skip}`, { to: 'debug' })
+    } catch (err) {
+      $.ui.log(`recompact: compaction did not start: ${String(err)}`, { to: 'debug' })
+    } finally {
+      isCompacting = false
+    }
+    return state
+  }).catch(($, e, next) => next(e))
 }
