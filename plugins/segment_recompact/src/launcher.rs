@@ -4106,6 +4106,12 @@ pub fn cmd_install(args: &[String]) -> i32 {
             eprintln!("install: {l}");
         }
     }
+    if ok && rc.is_none() {
+        let kept = crate::archive_all();
+        if kept > 0 {
+            println!("Kept {kept} original transcript(s) that compacted sessions point at, safe from Claude Code's cleanup.");
+        }
+    }
     if ok {
         0
     } else {
