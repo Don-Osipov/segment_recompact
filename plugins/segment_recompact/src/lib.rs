@@ -3185,6 +3185,7 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
     if !orig_session_id.is_empty() {
         if let Some(dir) = out_path.parent() {
             lineage_record(dir, &orig_session_id, &new_session, &out_path);
+            archive_lineage_dir(dir);
         }
     }
     Ok(Some((new_session, out_path)))
@@ -3276,6 +3277,119 @@ pub fn lineage_record(dir: &Path, parent: &str, child: &str, output: &Path) {
             lineage_path_for(dir).display()
         );
     }
+}
+
+// ------------------------------------------------------------------------------------- archive
+//
+// Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default). A twin's summaries
+// point at their originals, so a deleted original made recall and consolidation find nothing (36
+// of 135 twins on 2026-11-09). Every original a twin was built from is hard-linked into
+// recompact's own folder, which the cleanup does not sweep: free while the original exists, and
+// the words survive when the cleanup unlinks it.
+
+/// Where originals are kept, or None when archiving must not happen here: without an explicit
+/// `RECOMPACT_HOME`, only transcripts under `~/.claude/projects` are archived, so a test's or a
+/// tool's scratch project never lands in the live archive.
+fn archive_target(src: &Path) -> Option<PathBuf> {
+    let proj = src.parent()?;
+    let explicit = std::env::var_os("RECOMPACT_HOME").is_some();
+    if !explicit {
+        let projects = PathBuf::from(std::env::var_os("HOME")?).join(".claude").join("projects");
+        if proj.parent()? != projects.as_path() {
+            return None;
+        }
+    }
+    let root = launcher::recompact_home().join("archive");
+    Some(root.join(proj.file_name()?).join(src.file_name()?))
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// Keep one file: a hard link, or a copy across volumes. An existing archived copy is replaced
+/// only by a longer original (a transcript only grows), never by a shorter one.
+fn archive_file(src: &Path, dst: &Path) -> bool {
+    if !src.is_file() || same_file(src, dst) {
+        return false;
+    }
+    let src_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    if let Ok(m) = fs::metadata(dst) {
+        if m.len() >= src_len {
+            return false;
+        }
+    }
+    let Some(parent) = dst.parent() else { return false };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let tmp = parent.join(format!(".{}.{}", dst.file_name().and_then(|n| n.to_str()).unwrap_or("x"), uuid_v4()));
+    let made = fs::hard_link(src, &tmp).is_ok() || fs::copy(src, &tmp).is_ok();
+    if made && fs::rename(&tmp, dst).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp);
+    false
+}
+
+/// Archive one original and its subagent transcripts (`<id>/subagents/*`). Returns files kept.
+pub fn archive_session(src: &Path) -> usize {
+    let Some(dst) = archive_target(src) else { return 0 };
+    let mut n = archive_file(src, &dst) as usize;
+    let sub = src.with_extension("").join("subagents");
+    if let (Ok(entries), Some(dst_dir)) = (fs::read_dir(&sub), dst.parent()) {
+        let sid = src.file_stem().unwrap_or_default();
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                n += archive_file(&p, &dst_dir.join(sid).join("subagents").join(e.file_name())) as usize;
+            }
+        }
+    }
+    n
+}
+
+/// Archive every original that a twin in this project dir was built from. Idempotent and cheap
+/// (a link per new file), so it runs after each compaction and on install and update.
+pub fn archive_lineage_dir(dir: &Path) -> usize {
+    let mut n = 0;
+    for v in lineage_load(dir).values() {
+        if let Some(parent) = v.get("parent").and_then(|p| p.as_str()) {
+            let p = dir.join(format!("{parent}.jsonl"));
+            if p.exists() {
+                n += archive_session(&p);
+            }
+        }
+    }
+    n
+}
+
+/// Archive the originals behind every twin under `~/.claude/projects`.
+pub fn archive_all() -> usize {
+    let Some(home) = std::env::var_os("HOME") else { return 0 };
+    let root = PathBuf::from(home).join(".claude").join("projects");
+    let mut n = 0;
+    for e in fs::read_dir(&root).into_iter().flatten().flatten() {
+        if lineage_path_for(&e.path()).exists() {
+            n += archive_lineage_dir(&e.path());
+        }
+    }
+    n
+}
+
+/// `<session>.jsonl` in the archive, when the projects folder no longer has it.
+pub fn locate_archived(session: &str) -> Option<PathBuf> {
+    let name = format!("{}.jsonl", session.strip_suffix(".jsonl").unwrap_or(session));
+    let root = launcher::recompact_home().join("archive");
+    fs::read_dir(&root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&name))
+        .find(|p| p.is_file())
 }
 
 /// Remove a lineage entry (used when its output file is deleted, e.g. by the churn guard) so
@@ -5028,7 +5142,7 @@ pub fn locate_session(hint: Option<&Path>, session: &str) -> Option<PathBuf> {
             }
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, p)| p).or_else(|| locate_archived(session))
 }
 
 /// The raw transcript a synthetic summary points at, surviving relocation: the recorded path, or
