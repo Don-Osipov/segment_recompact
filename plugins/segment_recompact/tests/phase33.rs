@@ -233,7 +233,9 @@ fn summarize_drops_an_end_notice_once_nothing_names_its_task() {
     assemble(&src, &out, Some(&sums));
     let twin = read(&out);
     assert!(notices(&twin).is_empty());
-    assert!(!visible(&twin).contains(AGENT));
+    // The history no longer names the task; the closing state block may list it as ended.
+    let history: Vec<Value> = twin.iter().filter(|r| r.get("recompactPreamble").is_none()).cloned().collect();
+    assert!(!visible(&history).contains(AGENT));
     let got = rehydrate_select(&twin, "0").expect("the summary recalls its records");
     assert!(got.iter().any(|r| r.to_string().contains("the count is 48213")));
 }

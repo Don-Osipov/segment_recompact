@@ -44,6 +44,7 @@ fn main() {
         "resume" => cmd_resume(&args[2..]),
         "scan" => cmd_scan(&args[2..]),
         "eval" => cmd_eval(&args[2..]),
+        "state" => recompact::state::cmd_state(&args[2..]),
         _ => {
             eprintln!("{USAGE}");
             2

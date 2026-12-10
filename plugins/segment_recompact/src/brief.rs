@@ -60,7 +60,7 @@ pub(crate) fn tool_result_texts(r: &Value) -> Vec<(String, String, bool)> {
     out
 }
 
-fn pr_number_after(cmd: &str, sub: &str) -> Option<String> {
+pub(crate) fn pr_number_after(cmd: &str, sub: &str) -> Option<String> {
     let i = cmd.find(sub)?;
     cmd[i + sub.len()..]
         .split_whitespace()
@@ -70,7 +70,7 @@ fn pr_number_after(cmd: &str, sub: &str) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-fn pr_urls(text: &str) -> Vec<String> {
+pub(crate) fn pr_urls(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("/pull/") {
@@ -87,7 +87,7 @@ fn pr_urls(text: &str) -> Vec<String> {
 }
 
 /// A `git commit` success line: "[branch abc1234] message".
-fn commit_lines(text: &str) -> Vec<(String, String)> {
+pub(crate) fn commit_lines(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
@@ -108,7 +108,7 @@ fn commit_lines(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn branch_created(cmd: &str) -> Option<String> {
+pub(crate) fn branch_created(cmd: &str) -> Option<String> {
     for flag in ["checkout -b ", "switch -c ", "checkout -B ", " -b "] {
         if let Some(i) = cmd.find(flag) {
             if flag == " -b " && !cmd.contains("worktree add") {
@@ -359,7 +359,7 @@ pub fn session_path_root(records: &[Value]) -> Option<String> {
 
 /// Longest directory prefix shared by most of the paths (every path but at most one outlier),
 /// when it saves real space.
-fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
     let paths: Vec<&str> = paths.filter(|p| p.starts_with('/')).collect();
     if paths.len() < 2 {
         return None;
@@ -1049,7 +1049,7 @@ fn is_instruction(sentence: &str) -> bool {
 }
 
 /// Sentences with the character that ended them, so questions can be told from instructions.
-fn sentences(text: &str) -> Vec<(String, char)> {
+pub(crate) fn sentences(text: &str) -> Vec<(String, char)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -1559,6 +1559,8 @@ pub struct PreambleInput<'a> {
     pub brief: Vec<String>,
     pub constraints: Vec<String>,
     pub last_check: Option<String>,
+    /// The working-state block (state.rs), rendered last: the text nearest the next action.
+    pub state: Option<String>,
 }
 
 /// The orientation note that closes every twin. Reading rules first (they never change), then
@@ -1613,5 +1615,9 @@ pub fn preamble_text(p: &PreambleInput) -> String {
         "\nThis session: {}. If it grows large again: `recompact continue {} --summarize-with haiku`.",
         p.new_session, p.new_session
     ));
+    if let Some(block) = &p.state {
+        s.push_str("\n\n");
+        s.push_str(block);
+    }
     s
 }
