@@ -4831,7 +4831,9 @@ pub fn switch(
         }
         (Some(sh), Some(id), Some((t, m))) => thresholds(sh, id, m, *t).0,
         (_, _, Some((t, m))) => user_at(session).unwrap_or_else(|| default_at_for(m, *t)),
-        _ => user_at(session).unwrap_or_else(|| default_at(1_000_000)),
+        _ => user_at(session).unwrap_or_else(|| {
+            default_at(in_place_rec.as_ref().and_then(|r| get_u(r, "window")).unwrap_or(1_000_000))
+        }),
     };
     let now = live
         .as_ref()

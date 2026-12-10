@@ -392,7 +392,10 @@ pub fn on_inproc_due(input: &Value) -> Value {
     let window = get_u(&rec, "window").unwrap_or(0);
     if window > 0 && live * 2 >= window {
         let (records, _) = select_active(load_jsonl(&transcript));
-        let size = calibrate_lineage(&records).current_tokens(&records).max(live);
+        // The output that overflowed was never sent, so no usage counts it (and the error reply
+        // records a usage of 0): estimate the whole conversation.
+        let calib = calibrate_lineage(&records);
+        let size = calib.current_tokens(&records).max(calib.context_tokens(&records)).max(live);
         if at_window_end("plugin", size, window) {
             return json!({"compact": true, "kick": true, "reason": format!("{} at a {} window", fmt_k(size), fmt_k(window)),
                           "prompt": kick_prompt(true)});
