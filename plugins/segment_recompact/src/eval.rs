@@ -1853,6 +1853,45 @@ mod tests {
         assert!((c - (0.000008 + 0.02 + 0.02 + 1.6)).abs() < 1e-6, "{c}");
     }
 
+    fn steps_row(exact: &[bool], probe: (u64, u64)) -> Value {
+        let steps: Vec<Value> = exact
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                json!({"i": i, "truth": "Bash git status", "samples": [{"action": "x", "exact": e, "target": e,
+                    "tool": true, "kind": true, "repeat": false, "recall": false, "cost": 0.1}]})
+            })
+            .collect();
+        json!({"ok": true, "mode": "steps", "steps": steps, "n_steps": exact.len(), "cost_usd": 0.2, "calls": 2,
+            "context_tokens": 1000, "probe": {"n": probe.1, "correct": probe.0}})
+    }
+
+    #[test]
+    fn step_measures_average_steps_and_the_report_pairs_points() {
+        let m = step_measures(&steps_row(&[true, false, true, true], (1, 4)), None).unwrap();
+        assert_eq!(m["exact"], 0.75);
+        assert_eq!(m["first"], 1.0);
+        assert_eq!(m["probe"], 0.25);
+        let mut rows: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        for (arm, sets) in [("full", [[true, true], [true, false], [true, true]]), ("twin", [[false, true], [false, false], [true, true]])] {
+            for (k, s) in sets.iter().enumerate() {
+                rows.entry(arm.into()).or_default().insert(format!("p{k}"), steps_row(s, (1, 2)));
+            }
+        }
+        let text = steps_report(&rows, None, &BTreeMap::new(), &[]);
+        assert!(text.contains("Paired against full"), "{text}");
+        assert!(text.contains("twin               same action, same target -33.3"), "{text}");
+        assert_eq!(points_needed(0.1, 0.05), 32.0);
+    }
+
+    #[test]
+    fn list_prices_follow_the_model() {
+        assert_eq!(list_price("claude-opus-5-5"), (4.0, 20.0, 0.20));
+        assert_eq!(list_price("claude-sonnet-5-5"), (2.0, 10.0, 0.10));
+        assert_eq!(list_price("claude-fable-5-2[1m]"), (8.0, 40.0, 0.20));
+        assert_eq!(list_price("claude-opus-5"), (5.0, 25.0, 0.50));
+    }
+
     #[test]
     fn mean_ci_of_identical_values_is_exact() {
         let (m, h) = mean_ci(&[0.5, 0.5, 0.5]);

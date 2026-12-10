@@ -1526,6 +1526,20 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_starts_at_a_turn_that_answers_no_call() {
+        let recs = session();
+        let rp = Replay::build(&recs);
+        let w = find_window(&rp, &recs, "CUT", 8, 1).unwrap();
+        let m = rp.msgs(&w.steps[1].msgs);
+        // The last 2 messages start with tool results: no valid start, so the tail moves forward
+        // to nothing; the last 4 start at the cut message.
+        assert!(tail_of(&m, 2).is_empty());
+        let t = tail_of(&m, 4);
+        assert_eq!(t.len(), 3);
+        assert_eq!(text_of(&t[0]), "please fix src/lib.rs now");
+    }
+
+    #[test]
     fn match_levels_nest() {
         let read = |p: &str| Some(("Read".to_string(), json!({"file_path": p})));
         assert_eq!(match_levels(&read("/a/src/x.rs"), &read("src/x.rs")), [false, true, true, true]);
