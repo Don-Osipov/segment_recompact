@@ -711,6 +711,7 @@ fn is_exchange_of(r: &Value, ids: &HashSet<String>) -> bool {
 fn emit_source(out: &mut Vec<Value>, r: &Value) {
     let mut tmp = Vec::new();
     emit_trimmed(&mut tmp, r, true, false);
+    let sel = recall_sel(r);
     for mut v in tmp {
         let mut cut = false;
         if let Some(blocks) = v.pointer_mut("/message/content").and_then(|c| c.as_array_mut()) {
@@ -719,8 +720,9 @@ fn emit_source(out: &mut Vec<Value>, r: &Value) {
                     continue;
                 }
                 let text = tool_result_text(b);
-                if text.chars().count() > SOURCE_MAX_CHARS {
-                    b["content"] = Value::String(truncate_head_tail(&text, SOURCE_MAX_CHARS, 0.6));
+                let kept = cut_marked(&text, SOURCE_MAX_CHARS, 0.6, "this fetched source", &sel);
+                if kept != text {
+                    b["content"] = Value::String(kept);
                     cut = true;
                 }
             }
@@ -1031,6 +1033,30 @@ pub fn truncate_head_tail(s: &str, n: usize, head_ratio: f32) -> String {
     let head: String = s.chars().take(head_n).collect();
     let tail: String = s.chars().skip(count - tail_n).collect();
     format!("{head}\n…[{} chars elided]…\n{tail}", count - n)
+}
+
+/// The 8-char uuid prefix a marker names: `recall` takes it as a selector and returns the verbatim
+/// record, from any generation back.
+pub fn recall_sel(r: &Value) -> String {
+    rec_uuid(r).map(|u| u.get(..8).unwrap_or(u).to_string()).unwrap_or_default()
+}
+
+/// `truncate_head_tail` for text a twin keeps: the cut says what it removed from, how much, and the
+/// id that recalls the whole record. A text that already carries this record's cut is left as it
+/// is, so a twin of a twin does not cut the marker itself.
+pub fn cut_marked(s: &str, n: usize, head_ratio: f32, what: &str, sel: &str) -> String {
+    if sel.is_empty() {
+        return truncate_head_tail(s, n, head_ratio);
+    }
+    let count = s.chars().count();
+    if count <= n || s.contains(&format!("; rehydrate {sel}]…")) {
+        return s.to_string();
+    }
+    let head_n = (n as f32 * head_ratio) as usize;
+    let tail_n = n.saturating_sub(head_n);
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(count - tail_n).collect();
+    format!("{head}\n…[{} chars elided from {what}; rehydrate {sel}]…\n{tail}", count - n)
 }
 
 fn last_prompt_text(records: &[Value]) -> Option<String> {
@@ -1771,6 +1797,232 @@ pub fn marker_names(text: &str, head: &str) -> String {
     out
 }
 
+/// The text of a background-task notice: a user record that opens with `<task-notification>`, or
+/// the same text delivered mid-turn as a `queued_command` attachment.
+pub fn task_notice_text(r: &Value) -> Option<&str> {
+    if delivered_kind(r) == Some("task_notification") {
+        return first_text(r);
+    }
+    if attachment_type(r) == Some("queued_command")
+        && r.pointer("/attachment/commandMode").and_then(|v| v.as_str()) == Some("task-notification")
+    {
+        return match r.pointer("/attachment/prompt") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Array(a)) => a.iter().find_map(|b| b.get("text").and_then(|v| v.as_str())),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{name}>"))?;
+    Some(&text[start..start + end])
+}
+
+/// (task id, status) for each task a notice names. A monitor's events carry no status; its end
+/// notice does. One block can name several tasks (Claude Code's own "2 background agents didn't
+/// finish" notice lists each id under one status).
+pub fn notice_tasks(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for block in text.split("<task-notification>").skip(1) {
+        let status = tag(block, "status").map(|s| s.trim().to_string());
+        for part in block.split("<task-id>").skip(1) {
+            if let Some(id) = part.split("</task-id>").next().map(str::trim) {
+                if !id.is_empty() && part.contains("</task-id>") {
+                    out.push((id.to_string(), status.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The records holding each background task's last notice with a status. On resume Claude Code
+/// (2.1.341) reports every task the transcript dispatched as "didn't finish before the previous
+/// session ended" unless a later notice opening `<task-notification>\n<task-id>…` carries a
+/// `<status>` for it; it matches on the task id alone (a notice with only id and status clears
+/// it, for a shell or an agent, as a user record or a queued attachment). These records survive
+/// every treatment, in `task_end_form`; earlier notices of the same task may go.
+pub fn task_end_notices(records: &[Value]) -> HashSet<usize> {
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, r) in records.iter().enumerate() {
+        let Some(text) = task_notice_text(r) else { continue };
+        for (id, status) in notice_tasks(text) {
+            if status.is_some() {
+                last.insert(id, i);
+            }
+        }
+    }
+    last.into_values().collect()
+}
+
+/// Above this, a kept end notice's `<result>` gives way to a marker; a short result (an exit code,
+/// a one-line answer) stays.
+pub const NOTICE_RESULT_KEEP: usize = 300;
+
+/// A task's end notice as a twin keeps it: every header line Claude Code reads (task id, tool-use
+/// id, output file, status, summary) verbatim, the harness's boilerplate `<note>` dropped, and a
+/// long `<result>` replaced by a marker that recalls it. Idempotent: a kept form is kept again
+/// unchanged by the next generation.
+pub fn task_end_form(r: &Value) -> Value {
+    let Some(text) = task_notice_text(r) else { return r.clone() };
+    let sel = recall_sel(r);
+    let out = shorten_notices(text, &sel);
+    let mut m = r.clone();
+    let mut changed = out != text;
+    if rec_type(r) == "attachment" {
+        if r.pointer("/attachment/prompt").is_some_and(|p| p.is_string()) {
+            m["attachment"]["prompt"] = Value::String(out);
+        } else {
+            changed = false;
+        }
+        // An attachment also stores the text it replays on resume, wrapped in a reminder.
+        for key in ["rendered", "renderedInHumanTurn"] {
+            if let Some(items) = m.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for it in items.iter_mut() {
+                    if let Some(s) = it.get("content").and_then(|v| v.as_str()) {
+                        let short = shorten_notices(s, &sel);
+                        if short != s {
+                            it["content"] = Value::String(short);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match m.pointer_mut("/message/content") {
+            Some(Value::Array(blocks)) => {
+                if let Some(b) = blocks.iter_mut().find(|b| b.get("type").and_then(|v| v.as_str()) == Some("text")) {
+                    b["text"] = Value::String(out);
+                }
+            }
+            Some(c) => *c = Value::String(out),
+            None => {}
+        }
+        m["recompactDelivered"] = Value::String("task_notification".into());
+    }
+    if !changed {
+        return r.clone();
+    }
+    m["recompactMasked"] = Value::Bool(true);
+    m
+}
+
+/// Every `<task-notification>` block in `text`, reduced as `task_end_form` describes.
+fn shorten_notices(text: &str, sel: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<task-notification>") {
+        out.push_str(&rest[..start]);
+        let block_end = rest[start..]
+            .find("</task-notification>")
+            .map(|e| start + e + "</task-notification>".len())
+            .unwrap_or(rest.len());
+        let block = &rest[start..block_end];
+        rest = &rest[block_end..];
+        let Some(cut) = ["\n<note>", "\n<result>"].iter().filter_map(|t| block.find(t)).min() else {
+            out.push_str(block);
+            continue;
+        };
+        out.push_str(&block[..cut]);
+        if let Some(result) = tag(block, "result") {
+            let n = result.chars().count();
+            if n <= NOTICE_RESULT_KEEP {
+                out.push_str(&format!("\n<result>{result}</result>"));
+            } else {
+                let head: String = result
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(MASK_PREVIEW_CHARS)
+                    .collect();
+                out.push_str(&format!(
+                    "\n<result>[recompact: elided {n}-char result, begins \"{head}…\"; rehydrate {sel} to recover it]</result>"
+                ));
+            }
+        }
+        if block.ends_with("</task-notification>") {
+            out.push_str("\n</task-notification>");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The marker for a notice that is not its task's last: which task, its status, the first words of
+/// its summary, and the id that recalls the notice verbatim.
+pub fn notice_marker(text: &str, sel: &str) -> String {
+    let what = notice_tasks(text)
+        .first()
+        .map(|(id, status)| {
+            let summary: String = text
+                .split("<task-notification>")
+                .nth(1)
+                .and_then(|b| tag(b, "summary"))
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let short: String = summary.chars().take(MASK_PREVIEW_CHARS).collect();
+            let more = if short.len() < summary.len() { "…" } else { "" };
+            format!(" ({id} {}: \"{short}{more}\")", status.as_deref().unwrap_or("event"))
+        })
+        .unwrap_or_default();
+    if sel.is_empty() {
+        format!("[recompact: task notification elided{what}]")
+    } else {
+        format!("[recompact: task notification elided{what}; rehydrate {sel} to recover it]")
+    }
+}
+
+/// Remove the end notices at `positions` whose tasks the rest of `out` never names. Claude Code
+/// raises the "didn't finish" alarm only for a task whose dispatch it finds in the transcript (in
+/// twin `027e0d49`: 8 tasks lost their end notice and no other record named them; none got an
+/// alarm; each of its 3 alarms named a task some other record still named), so once a summary has replaced the dispatch the end notice is dead weight, and a session
+/// that runs for weeks would otherwise carry one per task it ever started. The notice is still
+/// covered by its summary's provenance.
+fn drop_orphan_ends(out: &mut Vec<Value>, positions: &[usize]) {
+    if positions.is_empty() {
+        return;
+    }
+    let skip: HashSet<usize> = positions.iter().copied().collect();
+    let mut hay = String::new();
+    for (i, r) in out.iter().enumerate() {
+        if skip.contains(&i) {
+            continue;
+        }
+        for k in ["message", "attachment", "toolUseResult"] {
+            if let Some(v) = r.get(k) {
+                hay.push_str(&v.to_string());
+            }
+        }
+    }
+    let orphan: HashSet<usize> = positions
+        .iter()
+        .copied()
+        .filter(|&i| {
+            task_notice_text(&out[i])
+                .map(notice_tasks)
+                .unwrap_or_default()
+                .iter()
+                .all(|(id, _)| !hay.contains(id.as_str()))
+        })
+        .collect();
+    if orphan.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    out.retain(|_| {
+        i += 1;
+        !orphan.contains(&(i - 1))
+    });
+}
+
 pub fn mask_record(r: &Value) -> Masked {
     let mut m = r.clone();
     let mut changed = false;
@@ -1817,10 +2069,11 @@ pub fn mask_record(r: &Value) -> Masked {
                     let is_error = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
                     let chars = text.chars().count();
                     let replacement = if is_error {
-                        if chars <= MASK_ERROR_BUDGET {
+                        let cut = cut_marked(&text, MASK_ERROR_BUDGET, 0.5, "this error output", &sel);
+                        if cut == text {
                             continue; // errors under budget stay verbatim
                         }
-                        truncate_head_tail(&text, MASK_ERROR_BUDGET, 0.5)
+                        cut
                     } else {
                         if chars <= MASK_RESULT_MIN {
                             continue; // short results stay verbatim; a placeholder would not be smaller
@@ -1844,11 +2097,13 @@ pub fn mask_record(r: &Value) -> Masked {
                     }
                 }
                 Some("tool_use") => {
+                    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("tool").to_string();
                     if let Some(input) = b.get_mut("input").and_then(|i| i.as_object_mut()) {
-                        for (_k, v) in input.iter_mut() {
+                        for (k, v) in input.iter_mut() {
                             if let Some(s) = v.as_str() {
                                 if s.chars().count() > MASK_INPUT_FIELD_MAX {
-                                    *v = Value::String(truncate_head_tail(s, 500, 0.5));
+                                    let what = format!("{name} input `{k}`");
+                                    *v = Value::String(cut_marked(s, 500, 0.5, &what, &sel));
                                     changed = true;
                                 }
                             }
@@ -1877,8 +2132,11 @@ pub fn mask_record(r: &Value) -> Masked {
         let text = first_text(r).unwrap_or("").to_string();
         let chars = text.chars().count();
         let replacement = match kind {
-            "task_notification" => Some("[recompact: task notification elided]".to_string()),
-            "teammate_message" if chars > 4000 => Some(truncate_head_tail(&text, 4000, 0.6)),
+            // A marker this function already wrote stays as it is; a bare one from an older
+            // version gains the id.
+            "task_notification" if text.starts_with("[recompact:") && text.contains("; rehydrate ") => None,
+            "task_notification" => Some(notice_marker(&text, &sel)),
+            "teammate_message" if chars > 4000 => Some(cut_marked(&text, 4000, 0.6, "this teammate message", &sel)),
             _ => None,
         };
         if let Some(newtext) = replacement {
@@ -2396,7 +2654,7 @@ pub fn closing_for_reply(records: &[Value], part: &[usize], reply: &str) -> Opti
     if reply.trim().is_empty() {
         return None;
     }
-    let text = part.iter().rev().find_map(|&i| {
+    let (text, sel) = part.iter().rev().find_map(|&i| {
         let r = &records[i];
         // An earlier summary is not a closing message: carrying it would restore what a
         // consolidation removes.
@@ -2408,10 +2666,11 @@ pub fn closing_for_reply(records: &[Value], part: &[usize], reply: &str) -> Opti
                 .then(|| b.get("text").and_then(|v| v.as_str()))
                 .flatten()
                 .filter(|t| !t.trim().is_empty())
+                .map(|t| (t, recall_sel(r)))
         })
     })?;
     (text.chars().count() >= 120 && (refers_back(reply) || names_listed_items(reply, text)))
-        .then(|| truncate_head_tail(text.trim(), 3000, 0.4))
+        .then(|| cut_marked(text.trim(), 3000, 0.4, "this message", &sel))
 }
 
 /// ACE's "context collapse": a ledger rewritten wholesale sheds items a pass at a time. Warn when
@@ -2888,6 +3147,9 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
             && !(drop_old_ledgers && truthy(&records[i], "recompactLedger"))
             && !is_own_skill_body(&records[i])
     };
+    let task_ends = task_end_notices(&records);
+    // Positions in `out` of end notices kept from summarized units (see `drop_orphan_ends`).
+    let mut summarized_ends: Vec<usize> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
 
     // Head: keep only records that carry a uuid (drop ephemeral scaffolding like queue-operation).
@@ -2973,6 +3235,8 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                         }
                         if treatment == Treatment::Mask && is_exchange_of(&records[i], &sources) {
                             emit_source(&mut out, &records[i]);
+                        } else if treatment == Treatment::Mask && task_ends.contains(&i) {
+                            out.push(task_end_form(&records[i]));
                         } else {
                             emit_trimmed(&mut out, &records[i], !pinned, treatment == Treatment::Mask);
                         }
@@ -2988,11 +3252,15 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                     // One synthetic record per part, carrying provenance to the exact raw records
                     // it replaced, so recall can recover the verbatim originals.
                     out.push(make_synthetic(seg, part, key, p == 0, text));
-                    // What the human typed mid-turn is a user turn in all but record type.
+                    // What the human typed mid-turn is a user turn in all but record type. A
+                    // task's end notice stays too: without it a resume reports the task stopped.
                     for &i in part {
                         if is_human_queued(&records[i]) {
                             let r = &records[i];
                             out.push(if outside { elide_images(r) } else { None }.unwrap_or_else(|| r.clone()));
+                        } else if task_ends.contains(&i) && keep_rec(i) {
+                            summarized_ends.push(out.len());
+                            out.push(task_end_form(&records[i]));
                         }
                     }
                     // Deferred tools the part loaded stay loaded: a tool is offered only while a
@@ -3013,6 +3281,7 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
     if let Some(l) = ledger_pending.take() {
         out.push(l); // keep >= segment count: the ledger still lands, at the end
     }
+    drop_orphan_ends(&mut out, &summarized_ends);
     // The preamble closes the file. It follows a completed turn (or the head, on a segment-less
     // file), so it never lands between a tool_use and its tool_result.
     out.push(preamble);
