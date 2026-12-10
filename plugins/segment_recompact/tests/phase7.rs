@@ -101,18 +101,24 @@ printf '}\n'
     )
 }
 
-/// A twin session whose old segments hold synthetic summaries with provenance into `raw`, plus a
-/// fat maskable tail turn so continue always has other material to work with.
+/// Fat summaries: consolidation only fires when it actually saves tokens, so the fixture's
+/// synthetics must cost more than an epoch recap (~400 tokens), like real ones do.
+fn fat(tag: &str) -> String {
+    format!("OLD-SUMMARY-{tag} about the widget. {}", "detail ".repeat(600))
+}
+
+/// A twin session whose first turn holds a full group of four synthetic summaries and whose
+/// second holds one, all with provenance into `raw`, plus a fat maskable tail turn so continue
+/// always has other material to work with.
 fn twin_with_synthetics(dir: &PathBuf, session: &str, raw_path: &str) -> PathBuf {
-    // Fat summaries: consolidation only fires when it actually saves tokens, so the fixture's
-    // synthetics must cost more than an epoch recap (~400 tokens), like real ones do.
-    let alpha = format!("OLD-SUMMARY-ALPHA about the widget. {}", "detail ".repeat(600));
-    let beta = format!("OLD-SUMMARY-BETA about polish. {}", "nuance ".repeat(600));
     let records = vec![
         user("u1", None, "build the widget", session),
-        synthetic("syn1", "u1", &alpha, raw_path, &["ra1", "ra2"], session),
-        user("u2", Some("syn1"), "polish the widget", session),
-        synthetic("syn2", "u2", &beta, raw_path, &["ra3"], session),
+        synthetic("syn1", "u1", &fat("ALPHA"), raw_path, &["ra1", "ra2"], session),
+        synthetic("syn1b", "syn1", &fat("BRAVO"), raw_path, &["ra2b"], session),
+        synthetic("syn1c", "syn1b", &fat("CHARLIE"), raw_path, &["ra2c"], session),
+        synthetic("syn1d", "syn1c", &fat("DELTA"), raw_path, &["ra2d"], session),
+        user("u2", Some("syn1d"), "polish the widget", session),
+        synthetic("syn2", "u2", &fat("BETA"), raw_path, &["ra3"], session),
         user("u3", Some("syn2"), "now write the report", session),
         assistant("a3", "u3", &format!("REPORT {}", "verbose ".repeat(6000)), session),
         user("u4", Some("a3"), "thanks", session),
@@ -130,7 +136,10 @@ fn gen0_raw(dir: &PathBuf) -> String {
         user("ru1", None, "build the widget", session),
         assistant("ra1", "ru1", "RAW-MARKER-ONE: I designed the widget frame.", session),
         assistant("ra2", "ra1", "RAW-MARKER-TWO: I welded the widget frame.", session),
-        assistant("ra3", "ra2", "RAW-MARKER-THREE: I polished the widget.", session),
+        assistant("ra2b", "ra2", "RAW-MARKER-TWO-B: I painted the frame.", session),
+        assistant("ra2c", "ra2b", "RAW-MARKER-TWO-C: I mounted the wheels.", session),
+        assistant("ra2d", "ra2c", "RAW-MARKER-TWO-D: I tested the brakes.", session),
+        assistant("ra3", "ra2d", "RAW-MARKER-THREE: I polished the widget.", session),
     ];
     let p = dir.join("gen0.jsonl");
     write_jsonl(&p, &records);
@@ -161,19 +170,23 @@ fn epoch_consolidation_rederives_from_raw_not_summaries() {
     assert_ne!(latest, "twin-a");
     let out = fs::read_to_string(dir.join(format!("{latest}.jsonl"))).unwrap();
     assert!(
-        !out.contains("OLD-SUMMARY-ALPHA") && !out.contains("OLD-SUMMARY-BETA"),
-        "old synthetic summaries must be consolidated away"
+        !out.contains("OLD-SUMMARY-ALPHA") && !out.contains("OLD-SUMMARY-DELTA"),
+        "a full group of old synthetic summaries is consolidated away"
     );
     assert!(out.contains("Epoch recap"), "epoch records assembled");
+    assert!(
+        out.contains(&fat("BETA")),
+        "a lone summary is never rewritten: it stays byte-identical"
+    );
 
     let prompts = fs::read_to_string(dir.join("prompts.log")).unwrap();
     assert!(
-        prompts.contains("RAW-MARKER-ONE") && prompts.contains("RAW-MARKER-THREE"),
+        prompts.contains("RAW-MARKER-ONE") && prompts.contains("RAW-MARKER-TWO-D"),
         "epoch digests must be built from the RAW records"
     );
     assert!(
-        !prompts.contains("OLD-SUMMARY-ALPHA"),
-        "summary text must NEVER be fed to the summarizer"
+        !prompts.contains("OLD-SUMMARY-ALPHA") && !prompts.contains("RAW-MARKER-THREE"),
+        "summary text must NEVER be fed to the summarizer, and a lone summary is not re-derived"
     );
 }
 
@@ -210,12 +223,12 @@ fn summaries_inside_one_long_turn_consolidate_beyond_the_tail_budget() {
     let dir = tmp_dir();
     let raw = gen0_raw(&dir);
     let session = "auto-c";
-    let alpha = format!("OLD-SUMMARY-ALPHA about the widget. {}", "detail ".repeat(600));
-    let beta = format!("OLD-SUMMARY-BETA about polish. {}", "nuance ".repeat(600));
     let records = vec![
         user("u1", None, "keep going until the widget ships", session),
-        synthetic("syn1", "u1", &alpha, &raw, &["ra1", "ra2"], session),
-        synthetic("syn2", "syn1", &beta, &raw, &["ra3"], session),
+        synthetic("syn1", "u1", &fat("ALPHA"), &raw, &["ra1", "ra2"], session),
+        synthetic("syn1b", "syn1", &fat("BRAVO"), &raw, &["ra2b"], session),
+        synthetic("syn1c", "syn1b", &fat("CHARLIE"), &raw, &["ra2c"], session),
+        synthetic("syn2", "syn1c", &fat("BETA"), &raw, &["ra3"], session),
         assistant("a3", "syn2", &format!("REPORT {}", "verbose ".repeat(3000)), session),
         assistant("a4", "a3", "done", session),
         last_prompt("a4", "keep going until the widget ships", session),

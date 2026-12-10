@@ -537,6 +537,37 @@ pub fn refine_plans(
         }
     }
     apply_tail_budget(records, segs, plans, seg_parts, tail_budget_tokens, epochs);
+    // 3. A part holding only what a summary re-emits verbatim anyway (a message typed mid-turn, a
+    //    tool lookup) is kept as it is: a summary of it says nothing, and the next cycle would
+    //    summarize the re-emitted copy again.
+    for s in 0..segs.len() {
+        if plans[s].kept_verbatim || !plans[s].needs_summary {
+            continue;
+        }
+        for (p, part) in seg_parts[s].iter().enumerate() {
+            if !plans[s].pinned_parts.contains(&p) && carried_only(records, part) {
+                plans[s].pinned_parts.push(p);
+            }
+        }
+        plans[s].pinned_parts.sort_unstable();
+    }
+}
+
+/// A part made only of records every summary re-emits verbatim (mid-turn messages, tool lookups).
+pub fn carried_only(records: &[Value], part: &[usize]) -> bool {
+    let mut loads: HashSet<String> = HashSet::new();
+    let mut any = false;
+    for &i in part {
+        let r = &records[i];
+        if rec_uuid(r).is_none() {
+            continue;
+        }
+        if is_pinned_content(r) || !is_transparent(r, &mut loads) {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// Enforce the tail budget on the plan. Measured in visible chars at the fixed default ratio, not
@@ -781,25 +812,88 @@ fn tool_ids(r: &Value) -> (Vec<&str>, Vec<&str>) {
     (uses, results)
 }
 
+/// The text of a summary record without its footer line, which differs between copies (it holds
+/// the record's own uuid). Two summaries with the same body say exactly the same thing.
+pub fn synthetic_body(r: &Value) -> Option<&str> {
+    if !truthy(r, "recompactSynthetic") {
+        return None;
+    }
+    let text = r.pointer("/message/content/0/text")?.as_str()?;
+    Some(match text.rfind("\n[recompact summary ") {
+        Some(i) => &text[..i],
+        None => text,
+    })
+}
+
+/// How many unit summaries a summary record stands for: 1 for a unit's own summary, the sum of
+/// its inputs for a consolidated one.
+pub fn synth_weight(r: &Value) -> u64 {
+    r.pointer("/recompactEpoch/weight").and_then(|v| v.as_u64()).unwrap_or(1).max(1)
+}
+
+/// Consolidation tier: a group of `EPOCH_MIN_MERGE` same-tier summaries consolidates into one of
+/// the next tier, so each summary is re-derived about once per tier (log4 of the history), and
+/// the older, higher-tier records of a twin stay byte-identical while the newest tier fills.
+pub fn synth_tier(weight: u64) -> u32 {
+    let (mut t, mut w) = (0u32, weight.max(1));
+    while w >= EPOCH_MIN_MERGE as u64 {
+        w /= EPOCH_MIN_MERGE as u64;
+        t += 1;
+    }
+    t
+}
+
+/// Fewest same-tier summaries a consolidation merges. A lone summary is never rewritten: a
+/// rewrite of one summary saves nothing but its carried lines, and 248 of 248 real rewrites lost
+/// them (error lines visible fell from 93% to 27% in one generation).
+pub const EPOCH_MIN_MERGE: usize = 4;
+
+/// Records every summarized part re-emits verbatim beneath its summary (a message typed mid-turn,
+/// a deferred-tool lookup and its result). Next to earlier summaries they belong with them: as a
+/// part of their own they were summarized again each cycle and emitted again (1,662 duplicate
+/// summaries in 76 real twins, 54 copies of one in a single twin).
+fn is_transparent(r: &Value, loads: &mut HashSet<String>) -> bool {
+    if is_human_queued(r) {
+        return true;
+    }
+    let calls = tool_load_calls(r);
+    if !calls.is_empty() {
+        loads.extend(calls.into_iter().map(str::to_string));
+        return true;
+    }
+    let (uses, results) = tool_ids(r);
+    rec_type(r) == "user" && uses.is_empty() && !results.is_empty() && results.iter().all(|id| loads.contains(*id))
+}
+
 pub fn split_parts(records: &[Value], seg: &Segment, threshold: usize) -> Vec<Vec<usize>> {
     let pinned = |i: usize| is_pinned_content(&records[i]);
-    let mixed = seg.activity.iter().any(|&i| pinned(i))
-        && seg
-            .activity
-            .iter()
-            .any(|&i| !pinned(i) && rec_uuid(&records[i]).is_some());
-    if !mixed {
+    if !seg.activity.iter().any(|&i| pinned(i)) {
         return split_run(records, &seg.activity, threshold);
     }
-    // A turn holding earlier summaries next to raw records (a final turn the tail budget cut in
-    // an earlier generation, a ledger at the end of a turn): cut at every boundary between the
-    // two, so the summaries stay exactly as they are while the raw remainder stays compactable.
+    // A turn holding earlier summaries (a turn an earlier generation summarized, a final turn the
+    // tail budget cut, a ledger at the end of a turn): cut at every boundary between summaries and
+    // raw records, so the summaries stay exactly as they are while the raw remainder stays
+    // compactable. Records a summary carries (mid-turn messages, tool lookups) stay with the run
+    // they sit in. An exact copy of an earlier summary in the turn is left out: it says nothing
+    // the first copy does not, and its own copy of what it covered is still emitted.
     let mut runs: Vec<Vec<usize>> = Vec::new();
     let mut cur: Vec<usize> = Vec::new();
     let mut cur_kind: Option<bool> = None;
     let mut pending: HashSet<String> = HashSet::new();
+    let mut loads: HashSet<String> = HashSet::new();
+    let mut bodies: HashSet<&str> = HashSet::new();
     for &i in &seg.activity {
-        let kind = rec_uuid(&records[i]).map(|_| pinned(i));
+        if let Some(body) = synthetic_body(&records[i]) {
+            if !bodies.insert(body) {
+                continue;
+            }
+        }
+        let kind = match rec_uuid(&records[i]) {
+            None => None,
+            Some(_) if pinned(i) => Some(true),
+            Some(_) if is_transparent(&records[i], &mut loads) => None,
+            Some(_) => Some(false),
+        };
         if let (Some(k), Some(ck)) = (kind, cur_kind) {
             if k != ck && pending.is_empty() && !cur.is_empty() {
                 runs.push(std::mem::take(&mut cur));
@@ -821,10 +915,32 @@ pub fn split_parts(records: &[Value], seg: &Segment, threshold: usize) -> Vec<Ve
     }
     let mut parts = Vec::new();
     for run in runs {
-        if run.iter().any(|&i| pinned(i)) {
-            parts.push(run);
-        } else {
+        if !run.iter().any(|&i| pinned(i)) {
             parts.extend(split_run(records, &run, threshold));
+            continue;
+        }
+        let synthetic_only = run
+            .iter()
+            .all(|&i| !pinned(i) || truthy(&records[i], "recompactSynthetic"));
+        if !synthetic_only {
+            parts.push(run);
+            continue;
+        }
+        // Summaries group by consolidation tier; the records each carries stay in its group.
+        let mut group: Vec<usize> = Vec::new();
+        let mut tier: Option<u32> = None;
+        for i in run {
+            if truthy(&records[i], "recompactSynthetic") {
+                let t = synth_tier(synth_weight(&records[i]));
+                if tier.is_some_and(|x| x != t) && !group.is_empty() {
+                    parts.push(std::mem::take(&mut group));
+                }
+                tier = Some(t);
+            }
+            group.push(i);
+        }
+        if !group.is_empty() {
+            parts.push(group);
         }
     }
     parts
@@ -1108,6 +1224,8 @@ pub struct UnitPlan {
     pub cost: [usize; 3],
     /// non-empty when a floor limits demotion ("error": never below mask)
     pub floor: &'static str,
+    /// A consolidation of earlier summaries, re-derived from raw: demoted only as a last resort.
+    pub epoch: bool,
 }
 
 pub struct BudgetPlan {
@@ -1310,11 +1428,25 @@ pub fn plan_budget_calibrated(
             .iter()
             .filter(|&&i| truthy(&records[i], "recompactSynthetic"))
             .count();
+        let mut summary = summary;
+        let mut epoch = false;
         if syn > 0 {
-            match epochs.get(&key) {
-                Some(Some(_)) => {
-                    salience = 0.0; // oldest, already-compressed: first to coarsen
+            match (epochs.get(&key), epoch_members(records, part)) {
+                (Some(Some(_)), Some(members)) => {
+                    salience = 0.0;
                     floor = "";
+                    epoch = true;
+                    // A consolidation keeps the merged summaries' carried lines and re-emits the
+                    // records they carry; price both, or a merge that saves nothing looks free.
+                    let carried = epoch_carried(records, &members, "").chars().count();
+                    let kept: Vec<usize> = part
+                        .iter()
+                        .copied()
+                        .filter(|&i| !truthy(&records[i], "recompactSynthetic"))
+                        .collect();
+                    summary = summary_tokens(&key).unwrap_or(unknown_summary)
+                        + calib.tokens(carried)
+                        + tokens_of(&kept);
                 }
                 _ => floor = "pinned",
             }
@@ -1326,17 +1458,22 @@ pub fn plan_budget_calibrated(
             treatment: Treatment::Verbatim,
             cost: [verbatim, mask, summary],
             floor,
+            epoch,
         });
     }
 
     let mut total = fixed + units.iter().map(|u| u.cost[0]).sum::<usize>();
+    // Earlier summaries are rewritten only as a last resort: every raw unit is demoted first, so
+    // a twin's older part stays byte-identical (and prompt-cached) while there is anything else
+    // to shrink, and a summary is re-derived only when the budget cannot be met without it.
+    let mut epoch_phase = false;
     loop {
         if total <= target {
             break;
         }
         let mut best: Option<(usize, Treatment, usize, f32)> = None; // (idx, next, savings, score)
         for (i, u) in units.iter().enumerate() {
-            if u.floor == "pinned" {
+            if u.floor == "pinned" || (u.epoch && !epoch_phase) {
                 continue;
             }
             // The error floor blocks summarization unless the operator lifted it explicitly.
@@ -1361,6 +1498,10 @@ pub fn plan_budget_calibrated(
             }
         }
         let Some((i, next, savings, _)) = best else {
+            if !epoch_phase {
+                epoch_phase = true;
+                continue;
+            }
             break; // floors hold: over target and nothing left to demote
         };
         units[i].treatment = next;
@@ -2779,15 +2920,36 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
         } else {
             None
         };
-        let text = format!(
-            "{}{}\n{}",
-            augment_summary(&records, part, &summary, &mentions, &anchor_skip, path_root.as_deref()),
-            closing
-                .map(|c| format!("\n⟨carried⟩ my closing message, verbatim, which the next user turn answers:\n{c}"))
-                .unwrap_or_default(),
-            summary_footer(key, &uuid)
-        );
-        json!({
+        // A consolidation of earlier summaries keeps what they carried; its records are summaries,
+        // which hold no tool errors or file edits of their own to derive lines from.
+        let members = epoch_members(&records, part);
+        let text = match &members {
+            Some(m) => format!(
+                "{}{}\n{}",
+                summary.trim_end(),
+                epoch_carried(&records, m, &summary),
+                summary_footer(key, &uuid)
+            ),
+            None => format!(
+                "{}{}\n{}",
+                augment_summary(&records, part, &summary, &mentions, &anchor_skip, path_root.as_deref()),
+                closing
+                    .map(|c| format!("\n⟨carried⟩ my closing message, verbatim, which the next user turn answers:\n{c}"))
+                    .unwrap_or_default(),
+                summary_footer(key, &uuid)
+            ),
+        };
+        let (index, epoch) = match &members {
+            Some(m) => (
+                merged_index(&records, m),
+                json!({
+                    "weight": m.iter().map(|&i| synth_weight(&records[i])).sum::<u64>(),
+                    "merged": m.len(),
+                }),
+            ),
+            None => (segment_index(&records, part), Value::Null),
+        };
+        let mut rec = json!({
             "parentUuid": Value::Null,            // fixed up in the rechain pass
             "isSidechain": false,
             "userType": "external",
@@ -2805,7 +2967,7 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 "part": key,
                 "coveredUuids": covered
             },
-            "recompactIndex": segment_index(&records, part),
+            "recompactIndex": index,
             "message": {
                 "id": format!("msg_recompact_{}", uuid_v4().replace('-', "")),
                 "role": "assistant",
@@ -2814,7 +2976,11 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 "stop_reason": "end_turn",
                 "content": [{ "type": "text", "text": text }]
             }
-        })
+        });
+        if !epoch.is_null() {
+            rec["recompactEpoch"] = epoch;
+        }
+        rec
     };
 
     // Orientation preamble: the one message every model resumed into this file is guaranteed to
@@ -2966,6 +3132,14 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
                 Treatment::Summarize
             };
             match treatment {
+                Treatment::Verbatim if pinned && carried_only(&records, part) => {
+                    // Emitted exactly as a summary of its part would carry it.
+                    for &i in part {
+                        if keep_rec(i) {
+                            emit_trimmed(&mut out, &records[i], outside, false);
+                        }
+                    }
+                }
                 Treatment::Verbatim | Treatment::Mask => {
                     for &i in part {
                         if !keep_rec(i) {
@@ -3017,6 +3191,21 @@ fn run_assemble(args: &[String]) -> Result<Option<(String, PathBuf)>, i32> {
     // file), so it never lands between a tool_use and its tool_result.
     out.push(preamble);
 
+    // An exact copy of an earlier summary in the same turn adds nothing (older generations
+    // summarized re-emitted records again each cycle: 54 copies of one summary in one real twin).
+    {
+        let mut seen: HashSet<String> = HashSet::new();
+        out.retain(|r| {
+            if is_genuine_user(r) {
+                seen.clear();
+                return true;
+            }
+            match synthetic_body(r) {
+                Some(body) => seen.insert(body.to_string()),
+                None => true,
+            }
+        });
+    }
     // Summaries inherited from older generations carry older footers (or none); bring every one
     // to the current selector form. Idempotent, and the summary prose itself is never rewritten.
     for r in out.iter_mut() {
@@ -3982,6 +4171,201 @@ fn epoch_lines(
     true
 }
 
+/// The summary records of a part made only of this tool's summaries and the records they carry
+/// (mid-turn messages, tool lookups), oldest first; None for any other part.
+pub fn epoch_members(records: &[Value], part: &[usize]) -> Option<Vec<usize>> {
+    let mut loads: HashSet<String> = HashSet::new();
+    let mut members = Vec::new();
+    for &i in part {
+        let r = &records[i];
+        if truthy(r, "recompactSynthetic") {
+            members.push(i);
+        } else if rec_uuid(r).is_some() && !is_transparent(r, &mut loads) {
+            return None;
+        }
+    }
+    (!members.is_empty()).then_some(members)
+}
+
+/// The mechanical lines beneath one summary, read back from its text (the only form older
+/// summaries have them in).
+#[derive(Default)]
+struct Carried {
+    errors: Vec<String>,
+    used: Vec<String>,
+    files: Vec<String>,
+    files_more: usize,
+    closing: Option<String>,
+}
+
+fn backticked(s: &str) -> Vec<String> {
+    s.split('`').skip(1).step_by(2).map(str::to_string).collect()
+}
+
+fn parse_carried(text: &str) -> Carried {
+    let mut c = Carried::default();
+    let mut closing: Option<Vec<&str>> = None;
+    for line in text.lines() {
+        if let Some(lines) = closing.as_mut() {
+            if line.starts_with("[recompact summary ") {
+                break;
+            }
+            lines.push(line);
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("⟨carried⟩ ") else { continue };
+        if rest.starts_with("my closing message") {
+            closing = Some(Vec::new());
+        } else if rest.starts_with("error from ") {
+            c.errors.push(line.to_string());
+        } else if let Some(ids) = rest.strip_prefix("used later: ") {
+            c.used.extend(backticked(ids));
+        } else if let Some(files) = rest.strip_prefix("files changed: ") {
+            c.files.extend(backticked(files));
+            if let Some(n) = files.rsplit(", +").next().and_then(|t| t.strip_suffix(" more")) {
+                c.files_more += n.parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    c.closing = closing.map(|l| l.join("\n").trim_end().to_string()).filter(|s| !s.is_empty());
+    c
+}
+
+/// Characters a consolidated summary keeps of the lines carried beneath the summaries it merges
+/// (its own closing message aside).
+pub const CARRIED_UNION_CHARS: usize = 4000;
+
+/// The carried lines of every summary a consolidation merges, deduplicated, in priority order
+/// (errors, then identifiers later turns use, then changed files) within `CARRIED_UNION_CHARS`,
+/// plus the closing message of the last one when it carries one. A rewrite from raw keeps no
+/// mechanical lines of its own (its records are summaries, which hold no tool errors), so these
+/// are the only carriers of the exact error text and names once the summaries are gone.
+pub fn epoch_carried(records: &[Value], members: &[usize], summary: &str) -> String {
+    let mut errors: Vec<String> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut files_more = 0usize;
+    let mut closing = None;
+    for (n, &i) in members.iter().enumerate() {
+        let text = records[i].pointer("/message/content/0/text").and_then(|v| v.as_str()).unwrap_or("");
+        let c = parse_carried(text);
+        for e in c.errors {
+            let probe: String = e
+                .splitn(2, ": ")
+                .nth(1)
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            if !errors.contains(&e) && !(probe.trim().len() >= 8 && summary.contains(probe.trim())) {
+                errors.push(e);
+            }
+        }
+        for id in c.used {
+            if !used.contains(&id) && !summary.contains(id.as_str()) {
+                used.push(id);
+            }
+        }
+        for f in c.files {
+            let base = f.rsplit('/').next().unwrap_or(&f).to_string();
+            if !files.contains(&f) && !summary.contains(base.as_str()) {
+                files.push(f);
+            }
+        }
+        files_more += c.files_more;
+        if n + 1 == members.len() {
+            closing = c.closing;
+        }
+    }
+    let mut out = String::new();
+    let mut budget = CARRIED_UNION_CHARS;
+    let mut dropped = 0usize;
+    for e in &errors {
+        let cost = e.chars().count() + 1;
+        if cost <= budget {
+            out.push('\n');
+            out.push_str(e);
+            budget -= cost;
+        } else {
+            dropped += 1;
+        }
+    }
+    let list = |label: &str, items: &[String], more: usize, out: &mut String, budget: &mut usize| {
+        let head = format!("\n⟨carried⟩ {label}: ");
+        if items.is_empty() || head.chars().count() + 4 > *budget {
+            return items.len();
+        }
+        let mut shown: Vec<String> = Vec::new();
+        let mut used_chars = head.chars().count();
+        for it in items {
+            let c = it.chars().count() + 4;
+            if used_chars + c + 12 > *budget {
+                break;
+            }
+            used_chars += c;
+            shown.push(format!("`{it}`"));
+        }
+        let rest = items.len() - shown.len() + more;
+        if shown.is_empty() {
+            return items.len();
+        }
+        let line = format!(
+            "{head}{}{}",
+            shown.join(", "),
+            if rest > 0 { format!(", +{rest} more") } else { String::new() }
+        );
+        *budget = budget.saturating_sub(line.chars().count());
+        out.push_str(&line);
+        items.len() - shown.len()
+    };
+    dropped += list("used later", &used, 0, &mut out, &mut budget);
+    list("files changed", &files, files_more, &mut out, &mut budget);
+    if dropped > 0 {
+        out.push_str(&format!(
+            "\n⟨carried⟩ {dropped} more carried line(s) of the merged summaries are left out here; recall this summary's id to read them"
+        ));
+    }
+    if let Some(c) = closing {
+        out.push_str(&format!("\n⟨carried⟩ my closing message, verbatim, which the next user turn answers:\n{c}"));
+    }
+    out
+}
+
+/// The derived index of a consolidated summary: the union of the indexes of the summaries it
+/// merges.
+fn merged_index(records: &[Value], members: &[usize]) -> Value {
+    let mut files: Map<String, Value> = Map::new();
+    let mut commands: Vec<Value> = Vec::new();
+    let mut tools: Map<String, Value> = Map::new();
+    let mut errors = 0u64;
+    for &i in members {
+        let idx = &records[i]["recompactIndex"];
+        for (p, roles) in idx["files"].as_object().into_iter().flatten() {
+            let slot = files.entry(p.clone()).or_insert_with(|| json!([]));
+            for role in roles.as_array().into_iter().flatten() {
+                if let Some(a) = slot.as_array_mut() {
+                    if !a.contains(role) {
+                        a.push(role.clone());
+                    }
+                }
+            }
+        }
+        commands.extend(idx["commands"].as_array().into_iter().flatten().cloned());
+        for (t, n) in idx["tool_counts"].as_object().into_iter().flatten() {
+            let cur = tools.get(t).and_then(|v| v.as_u64()).unwrap_or(0);
+            tools.insert(t.clone(), json!(cur + n.as_u64().unwrap_or(0)));
+        }
+        errors += idx["error_count"].as_u64().unwrap_or(0);
+    }
+    let skip = commands.len().saturating_sub(50);
+    json!({
+        "files": files,
+        "commands": commands.into_iter().skip(skip).collect::<Vec<_>>(),
+        "tool_counts": tools,
+        "error_count": errors,
+    })
+}
+
 /// For every unit part (outside what the plan keeps whole) made entirely of this tool's own summaries: key → Some(digest built
 /// from the raw records their provenance covers), or None when any provenance hop is
 /// unresolvable (that part then stays verbatim via the planner's pin floor). Deterministic on
@@ -4001,12 +4385,15 @@ pub fn epoch_digests(
             continue;
         }
         for (p, part) in parts.iter().enumerate() {
-            if plans[s].pinned_parts.contains(&p)
-                || part.is_empty()
-                || !part
-                    .iter()
-                    .all(|&i| truthy(&records[i], "recompactSynthetic"))
-            {
+            if plans[s].pinned_parts.contains(&p) {
+                continue;
+            }
+            let Some(members) = epoch_members(records, part) else {
+                continue;
+            };
+            // Fewer than a full group of one tier: the summaries stay exactly as they are.
+            if members.len() < EPOCH_MIN_MERGE {
+                out.insert(seg_keys[s][p].clone(), None);
                 continue;
             }
             let mut lines = vec![
@@ -4019,9 +4406,20 @@ pub fn epoch_digests(
                 ),
                 (LINE_KEEP, "EARLIER, ALREADY-SUMMARIZED WORK — below is the RAW activity it covered. Write ONE consolidated recap of the whole span.".to_string()),
             ];
-            let ok = part
-                .iter()
-                .all(|&i| epoch_lines(&mut cache, &records[i], 0, &mut lines));
+            let mut ok = true;
+            for &i in part {
+                if truthy(&records[i], "recompactSynthetic") {
+                    ok &= epoch_lines(&mut cache, &records[i], 0, &mut lines);
+                } else if is_human_queued(&records[i]) {
+                    lines.push((
+                        LINE_PROSE,
+                        format!("USER (typed mid-turn): {}", truncate(&human_queued_text(&records[i]), 400)),
+                    ));
+                }
+                if !ok {
+                    break;
+                }
+            }
             if let Some(last) = lines.iter().rposition(|(_, l)| l.starts_with("ASSISTANT: ")) {
                 lines[last].0 = LINE_KEEP;
             }
