@@ -365,6 +365,12 @@ pub fn on_inproc_due(input: &Value) -> Value {
         let goal = transcript.as_deref().is_some_and(|t| has_active_goal(&load_jsonl(t)));
         json!(if goal { launcher::GOAL_KICK_PROMPT } else { launcher::KICK_PROMPT })
     };
+    // The turn ended: a compaction declined inside it may go now.
+    if rec.get("deferred").is_some() {
+        update_session(session, |v| {
+            v.as_object_mut().map(|o| o.remove("deferred"));
+        });
+    }
     let module_pending = input.get("pending").is_some_and(|p| p == &json!(true));
     if let Some(p) = rec.get("pending").filter(|p| p.is_object()).cloned() {
         update_session(session, |v| {
@@ -1072,13 +1078,30 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
     // rest. Anywhere else what the cache lacks is summarized.
     let window = opts.get("window").and_then(|v| v.as_str()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
     let reported = opts.get("context-tokens").and_then(|v| v.as_str()).and_then(|s| s.parse::<usize>().ok());
-    let trigger_size = now.max(reported.unwrap_or(0));
+    // At the overflow the output that overflowed was never sent, so neither the engine's last
+    // usage nor `now` counts it: the whole conversation is estimated too.
+    let trigger_size = now.max(calib.context_tokens(&live)).max(reported.unwrap_or(0));
     let fast = at_window_end(&trigger, trigger_size, window);
     if fast {
         opts.insert("cache-only".into(), Value::Bool(true));
     }
     let recent = calib.tokens(newest_output_chars(&live));
     let mut plan = build_plan(&trigger, inside_a_turn(&live), trigger_size, calib.overhead, conversation, mark_target, recent);
+    let declined = |why: &str| {
+        update_session(&id, |v| v["deferred"] = json!({"size": trigger_size, "at": crate::now_unix()}));
+        defer(out, why)
+    };
+    let decline_reason = format!(
+        "recompact: in the middle of this turn no twin gets under {}% of {} without hiding the turn's recent tool \
+output; it compacts at the next turn boundary",
+        ACCEPT_PERCENT,
+        fmt_k(trigger_size)
+    );
+    // Declined once in this turn and not at the window's end: decline again without building
+    // (Claude Code asks again before every request).
+    if plan.mid_turn && !fast && rec.get("deferred").is_some_and(|d| d.is_object()) {
+        return declined(&decline_reason);
+    }
     // At the window's end something must be installed: when not even the newest output fits,
     // it goes too (as a marker), and the smallest twin is taken.
     if fast && plan.steps.is_empty() {
@@ -1109,15 +1132,7 @@ pub fn cmd_inproc_twin(args: &[String]) -> i32 {
             // Installed, it would refill to the threshold within a step or two and Claude Code
             // would compact again and again (it stops that as "thrashing"). The next turn boundary
             // compacts without a turn under way.
-            return defer(
-                out,
-                &format!(
-                    "recompact: in the middle of this turn no twin gets under {}% of {} without hiding the \
-turn's recent tool output; it compacts at the next turn boundary",
-                    ACCEPT_PERCENT,
-                    fmt_k(trigger_size)
-                ),
-            );
+            return declined(&decline_reason);
         }
         return fail(out, "recompact made no smaller twin of this session");
     };
@@ -1178,6 +1193,7 @@ turn's recent tool output; it compacts at the next turn boundary",
         v["compactions"] = json!(get_u(v, "compactions").unwrap_or(0) + 1);
         if let Some(o) = v.as_object_mut() {
             o.remove("nudged");
+            o.remove("deferred");
         }
     });
     let body = json!({

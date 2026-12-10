@@ -37,13 +37,6 @@ const TYPED = ['/recompact', '/segment-recompact:recompact']
 type Row = { role: string; handle?: string; toolResults?: unknown[] }
 type Answer = { messages?: unknown[]; skip?: string; defer?: boolean; twin?: string; generation?: number }
 
-// Within the last 15% of the window (Claude Code's overflow, or its threshold that close): a
-// compaction there is never declined. The binary's `at_window_end` is the same rule.
-async function atWindowEnd($: any): Promise<boolean> {
-  const { context } = await $.session.usage()
-  return (context.tokens ?? 0) * 100 >= context.window * 85
-}
-
 async function home($: any): Promise<string> {
   return (await $.env.get('RECOMPACT_HOME')) ?? `${(await $.env.get('HOME')) ?? ''}/.claude/recompact`
 }
@@ -151,8 +144,6 @@ export const register: Register = on => {
   let turnEnded = false
   // A `/recompact` typed while a turn ran: compact when the session next goes idle.
   let pending = false
-  // Why this turn's `auto` compaction was declined (see `defer` in src/inproc.rs).
-  let deferred: string | undefined
 
   on('session.start', async ($, e, next) => {
     const result = await next(e)
@@ -184,16 +175,15 @@ export const register: Register = on => {
       active = await report($, interactive, off)
       if (!active) return next(e)
     }
-    // Declined once inside this turn: decline again without building, until the turn ends.
-    if (e.trigger === 'auto' && deferred !== undefined && !(await atWindowEnd($))) return { skip: deferred }
     const stem = `${await home($)}/inproc/work/${id}-${Date.now()}-${seq++}`
     const answer = await buildTwin($, e, stem)
     if (answer?.defer === true && e.trigger === 'auto') {
       // Inside a turn no twin got far enough under the threshold without hiding the turn's
       // recent output; installed, Claude Code would compact again a step later. The next turn
       // boundary compacts instead (Claude Code's threshold fires again before its first request).
-      deferred = answer.skip ?? 'recompact: compacts at the next turn boundary'
-      return { skip: deferred }
+      // The binary remembers the decline and repeats it without building, except at the
+      // window's end, which only it can see (the output that overflowed is in no usage).
+      return { skip: answer.skip ?? 'recompact: compacts at the next turn boundary' }
     }
     if (answer?.messages === undefined) {
       const why = answer?.skip ?? 'no twin'
@@ -228,7 +218,6 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       turnEnded = true
-      deferred = undefined
     }
     return next(e)
   })
