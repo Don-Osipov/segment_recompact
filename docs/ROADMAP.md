@@ -233,10 +233,12 @@ September to November 2026 literature.
       evidence behind it.
 
 Next, in evidence order:
-- [ ] **Originals outlive Claude Code's 30-day cleanup.** 36 of 135 twins hold summaries whose
-      source is gone, so recall and consolidation lose them. Transcripts here run 8.5 GB per 30
-      days, so raising `cleanupPeriodDays` is costly; hard-linking the originals a live twin
-      references is the likely fix.
+- [x] **Originals outlive Claude Code's 30-day cleanup** (v1.13.1). 36 of 135 twins held
+      summaries whose source was gone, so recall and consolidation lost them. Each compaction now
+      hard-links its original and that original's subagent transcripts into
+      `~/.claude/recompact/archive` (free while the original exists; 192 originals, 2.6 GB, on
+      2026-12-10), install and update do it for every existing twin, and recall falls back to the
+      archive. Originals already deleted cannot come back.
 - [ ] **Discard-and-rebuild churn.** 34 of 131 launcher twins were rebuilt because the session
       moved on; 25 rebuilds reused cached summaries only, so the new growth stayed verbatim.
 - [x] `recompact eval` (v1.13, below).
