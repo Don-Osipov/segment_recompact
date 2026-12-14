@@ -44,8 +44,15 @@ terminal and use claude as always:
   default. Set `RECOMPACT_WINDOW=200k` if your Opus or Sonnet plan has a 200k window.
   In a session with auto-compaction on, Claude Code's own compaction (including the one it runs
   after about an hour idle) yields to recompact. A typed `/compact` still runs Claude Code's.
+- On Claude Code 2.1.335 or later, the switch happens inside the running claude: the plugin's
+  hooks module answers Claude Code's own compaction (`/compact`, `/recompact`, its threshold, the
+  window's end) with recompact's compacted copy, in well under a second with summaries prepared
+  ahead. The session keeps its id. `RECOMPACT_INPROC=0` turns this off; older versions use the
+  path below, unchanged.
 - Background shells, monitors, agents, and scheduled prompts (`/loop`) keep running: claude is
-  not restarted, so nothing stops, and their notices arrive in the compacted session. Where
+  not restarted, so nothing stops, and their notices arrive in the compacted session.
+- Every original transcript a compacted session points at is kept in `~/.claude/recompact/archive`,
+  safe from Claude Code's 30-day cleanup, so `recall` reads it back word for word. Where
   claude must be restarted instead (no terminal, or `RECOMPACT_PTY=0`), compaction records them
   and the resumed session starts them again.
 - Background jobs (`claude --bg`, agent view) compact in place too, with no setup. Claude Code's
