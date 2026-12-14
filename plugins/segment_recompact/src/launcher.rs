@@ -4383,6 +4383,14 @@ pub fn setup_notice(input: &Value) -> Option<String> {
     if !matches!(source, "startup" | "resume") {
         return None;
     }
+    // A claude that compacts in place needs no launcher. Its hooks module reports only after this
+    // hook ends, so the version decides: a build that loads the module is not told about setup.
+    if std::env::var("RECOMPACT_INPROC").as_deref() != Ok("0")
+        && std::env::var_os("CLAUDE_CODE_EXECPATH").is_some()
+        && crate::inproc::claude_may_load_modules()
+    {
+        return None;
+    }
     let under = Shell::from_env().is_some_and(|s| s.is_own_claude());
     let gap = setup_gap(under)?;
     let mark = recompact_home().join("setup-notice.json");
@@ -4395,12 +4403,6 @@ pub fn setup_notice(input: &Value) -> Option<String> {
     }
     let _ = fs::create_dir_all(recompact_home());
     write_json(&mark, &json!({"at": now}));
-    // A claude that compacts in place needs no launcher. Its hooks module records that at session
-    // start, which can finish a moment after this hook starts, so wait for it briefly: at most
-    // once a day, and only where a notice would be shown.
-    if crate::inproc::wait_active(hook_session(input), Duration::from_millis(1500)) {
-        return None;
-    }
     Some(gap)
 }
 
