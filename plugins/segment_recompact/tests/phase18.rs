@@ -17,8 +17,19 @@ fn a_session_that_cannot_compact_in_place_says_why_and_setup_fixes_it() {
     std::env::remove_var("RECOMPACT_SHELL");
     // Run from a background job, this process would count as one.
     std::env::remove_var("CLAUDE_JOB_DIR");
+    // Run inside a claude that loads hooks modules, no notice would be due at all.
+    std::env::remove_var("CLAUDE_CODE_EXECPATH");
     std::env::set_var("RECOMPACT_HOME", home.join(".claude/recompact"));
     let start = json!({"session_id": "s1", "source": "startup"});
+
+    // A claude that loads hooks modules compacts in place and is never told about setup; an older
+    // one is.
+    std::env::set_var("CLAUDE_CODE_EXECPATH", "/x/versions/2.1.341");
+    assert!(setup_notice(&start).is_none(), "2.1.341 loads the module");
+    std::env::set_var("CLAUDE_CODE_EXECPATH", "/x/versions/2.1.300");
+    assert!(setup_notice(&start).is_some(), "2.1.300 does not");
+    std::env::remove_var("CLAUDE_CODE_EXECPATH");
+    let _ = fs::remove_file(home.join(".claude/recompact/setup-notice.json"));
 
     // Not set up: the notice names the fix, once a day.
     let n = setup_notice(&start).expect("notice");

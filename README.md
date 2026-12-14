@@ -44,8 +44,15 @@ terminal and use claude as always:
   default. Set `RECOMPACT_WINDOW=200k` if your Opus or Sonnet plan has a 200k window.
   In a session with auto-compaction on, Claude Code's own compaction (including the one it runs
   after about an hour idle) yields to recompact. A typed `/compact` still runs Claude Code's.
+- On Claude Code 2.1.335 or later, the switch happens inside the running claude: the plugin's
+  hooks module answers Claude Code's own compaction (`/compact`, `/recompact`, its threshold, the
+  window's end) with recompact's compacted copy, in well under a second with summaries prepared
+  ahead. The session keeps its id. `RECOMPACT_INPROC=0` turns this off; older versions use the
+  path below, unchanged.
 - Background shells, monitors, agents, and scheduled prompts (`/loop`) keep running: claude is
-  not restarted, so nothing stops, and their notices arrive in the compacted session. Where
+  not restarted, so nothing stops, and their notices arrive in the compacted session.
+- Every original transcript a compacted session points at is kept in `~/.claude/recompact/archive`,
+  safe from Claude Code's 30-day cleanup, so `recall` reads it back word for word. Where
   claude must be restarted instead (no terminal, or `RECOMPACT_PTY=0`), compaction records them
   and the resumed session starts them again.
 - Background jobs (`claude --bg`, agent view) compact in place too, with no setup. Claude Code's
@@ -72,6 +79,33 @@ terminal and use claude as always:
 - `/recompact off` turns it off for that session, `/recompact on 600k` changes its size,
   `/recompact status` shows where it stands, and `/recompact default on` makes it the default for
   new sessions. They answer instantly, without a model turn.
+
+### The switch in place (Claude Code with hooks modules)
+
+Where Claude Code loads plugin hooks modules (2.1.335 and later; seen working on 2.1.335 to 2.1.341),
+every compaction recompact makes goes into the running Claude Code process. The plugin's module
+(`hooks/inproc.ts`) answers Claude Code's own `session.compact` with recompact's twin. Nothing
+restarts: the session keeps its id, and its background shells, monitors, subagents and crons keep
+running; a helper started before the compaction still answers SendMessage after it.
+
+- `/recompact` typed: compacts at once, with no model turn (or when the running turn ends).
+- `/compact`, and Claude Code's own auto-compaction (its threshold, and the overflow at the end of
+  the window): answered with the twin. Inside a turn the twin keeps the turn's newest tool output
+  readable and lands at about 45% of the size that triggered it, so Claude Code does not compact
+  again a step later; when that cannot be done under 60%, recompact declines until the turn ends.
+  At the end of the window it takes the summaries the prewarm already wrote and masks the rest, in
+  well under a second; elsewhere it summarizes what the cache lacks.
+- The size mark (`/recompact on 600k`, `RECOMPACT_AT`, else 500k; 140k on Haiku 4.5): checked each time
+  the session goes idle after a turn, also with Claude Code's `autoCompactEnabled` off. A long
+  autonomous turn is asked to reach a checkpoint, is compacted when it ends, and is told to continue.
+- From halfway to the mark (or to Claude Code's own threshold, when its auto-compaction is on), the
+  summaries are written ahead in the background (the prewarm), so a compaction finds them ready.
+- The launcher's handoff, its typed `/recompact`, the PreCompact block and the gateway stand aside for
+  such a session. `/recompact status` and `recompact doctor` say which path a session takes and why.
+- A compaction record (the twin) is kept in `~/.claude/recompact/twins/`, not in the project folder,
+  so `/resume` does not list it. Recall reads it, and the originals stay in the session's own file.
+- `RECOMPACT_INPROC=0` turns it off. On a Claude Code without hooks modules, or one that refuses the
+  module, nothing changes: the launcher path above runs as before.
 
 Anything removed stays readable through the `recall` tool. `claude -p`, subcommands, and flags the
 launcher does not recognize run plain claude. New versions install themselves when claude starts
@@ -106,6 +140,9 @@ a shell file that defines `claude` itself. Editors do not go through the shell, 
 compacts and prints a resume command instead. The Claude desktop app has its own way in: see below.
 
 ### The Claude desktop app
+
+Where the desktop app's Claude Code loads the plugin's hooks module, its sessions switch in place
+as above and the gateway stands aside for them. For an app that does not:
 
 The desktop app runs Claude Code itself, so the launcher cannot switch its sessions, and a restart
 would end their background work. `recompact gateway` compacts them in place instead. It sits between
@@ -186,7 +223,18 @@ A compacted twin:
 
 Everything removed stays addressable. Each summary footer and each marker carries an 8-character id
 that the `recall` MCP tool resolves across every project directory, and `recall(query=…)` searches
-the originals behind a session's whole compaction lineage.
+the originals behind a session's whole compaction lineage. A query ranks records by the rarity of
+the words they hold, marks a hit that is the answer to an earlier recall, and says when a later
+record changed the file a hit is about. `recall(file=…)` lists every read, edit and write of one
+file, oldest first.
+
+A resumed session rarely asks. So each twin is written with an index of the exact values its
+source held and it no longer shows (`.recompact-push-<id>.json`, next to the twin), and two hooks
+read it. When your message names one of them, or a tool call's input names a commit, an id, a
+figure or a link the twin no longer shows, the hook adds the verbatim line around it and the
+recall id of the removed record: at most 1,500 characters, once per item in a session, and
+nothing when nothing matches. It never blocks a call. `RECOMPACT_PUSH=0` turns it off, and
+`recompact push show <twin.jsonl> --prompt "…"` prints what a message would add.
 
 Sizes are what the model is sent: visible text at the session model's measured tokenizer ratio,
 plus system and tool overhead. (The raw record size overstates a resumed twin by a median 3.6x.)

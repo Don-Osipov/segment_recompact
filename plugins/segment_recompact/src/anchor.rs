@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::Value;
 
 use crate::{
-    content, human_queued_text, is_genuine_user, is_human_queued, rec_type, truncate_head_tail,
+    content, cut_marked, human_queued_text, is_genuine_user, is_human_queued, rec_type, recall_sel,
 };
 
 /// Where a mention came from. Tool output is the noisiest source (an `ls` lists every path), so a
@@ -221,8 +221,16 @@ fn unescape_json_text(s: &str) -> String {
         .replace("\\\\", "\\")
 }
 
+/// The voiced text of one record as `Mentions` reads it: (voice weight, unescaped text).
+pub(crate) fn voiced(r: &Value) -> Vec<(u8, String)> {
+    voiced_text(r)
+        .into_iter()
+        .map(|(v, t)| (v as u8, unescape_json_text(&t)))
+        .collect()
+}
+
 /// Split text into candidate tokens for vocabulary lookup.
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -405,7 +413,7 @@ pub fn error_evidence(
                 .unwrap_or_else(|| "tool".into());
             out.push((
                 tool,
-                truncate_head_tail(&text, each, 0.6).replace('\n', " ⏎ "),
+                cut_marked(&text, each, 0.6, "this error", &recall_sel(&records[i])).replace('\n', " ⏎ "),
             ));
             if out.len() >= max_errors {
                 return out;

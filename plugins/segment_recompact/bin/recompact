@@ -84,19 +84,29 @@ fetch() {
   chmod +x "$tmp" && mv -f "$tmp" "$cached"
 }
 
+# A build that failed is not tried again for an hour: it would fail the same way, and every
+# start would wait on it.
+failed="$cached.buildfailed"
 build() {
   command -v cargo >/dev/null 2>&1 || return 1
+  if [ -n "$(find "$failed" -mmin -60 2>/dev/null)" ]; then
+    return 1
+  fi
   echo "recompact: building v$version with cargo (first run only)" >&2
-  cargo build --release --quiet --manifest-path "$root/Cargo.toml" \
+  if cargo build --release --quiet --manifest-path "$root/Cargo.toml" \
     --target-dir "$home/build" >&2 &&
     cp "$home/build/release/recompact" "$cached.part.$$" &&
-    chmod +x "$cached.part.$$" && mv -f "$cached.part.$$" "$cached"
+    chmod +x "$cached.part.$$" && mv -f "$cached.part.$$" "$cached"; then
+    rm -f "$failed"
+    return 0
+  fi
+  rm -f "$cached.part.$$"
+  : >"$failed"
+  return 1
 }
 
-# Claude Code stops a hook at its timeout, and a download or build can take longer, so it would
-# never finish and every prompt would wait on it again. A hook starts it in the background and
-# does nothing this time; the next hook finds the binary.
-if [ "${1:-}" = hook ]; then
+# Fetch or build in the background, once at a time: the next run finds the binary.
+in_background() {
   lock="$cached.fetching"
   # A download that died with the machine must not block the ones after it.
   if [ -n "$(find "$lock" -prune -mmin +30 2>/dev/null)" ]; then
@@ -108,11 +118,33 @@ if [ "${1:-}" = hook ]; then
       rmdir "$lock"
     ) </dev/null >/dev/null 2>&1 &
   fi
+}
+
+# Claude Code stops a hook at its timeout, and a download or build can take longer, so it would
+# never finish and every prompt would wait on it again. A hook starts it in the background and
+# does nothing this time; the next hook finds the binary.
+if [ "${1:-}" = hook ]; then
+  in_background
   exit 0
 fi
 
+# No binary for this version yet: its release may still be building after the plugin updated, or
+# the machine is offline. Run the newest binary already here, and fetch or build this version in
+# the background, so no start waits on a download or a cold build.
+prev="$(ls -td "$home"/bin/recompact-*-"$target" 2>/dev/null | head -n 1)"
+if [ -n "$prev" ] && [ -x "$prev" ]; then
+  in_background
+  echo "recompact: no binary for v$version yet; using $(basename "$prev")" >&2
+  run "$prev" "$@"
+fi
+# Nothing here at all (a first install): this run has to wait for it.
 if fetch || build; then
   run "$cached" "$@"
+fi
+if [ "${1:-}" = shell ]; then
+  shift
+  echo "recompact: no binary for v$version yet; starting claude without recompact" >&2
+  exec claude "$@"
 fi
 echo "recompact: no binary for $target v$version (download failed and cargo is not installed)" >&2
 exit 127

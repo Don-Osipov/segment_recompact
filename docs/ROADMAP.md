@@ -300,6 +300,133 @@ What the measurement can and cannot see:
   `--samples` defaults to 1.
 
 Next:
-- [ ] A cheaper behavior score: more scored items per point (probe questions about details the
-      next turns used, mined mechanically), so fewer points reach the same power.
+- [x] A cheaper behavior score: the step replay (`eval run --mode steps`, v1.14 below).
+
+## v1.14 (2026-12): the step replay
+
+- [x] **Requests rebuild exactly.** Claude Code 2.1.300+ records every API request; a message hash is
+      SHA-256 of the message as sorted compact JSON, and every hash without a blob is a transcript
+      record (one record, an assistant reply joined by message id, or a run of user records). 15,932
+      of 15,932 requests in 144 sessions rebuilt (`eval check`).
+- [x] **Every step of the next turn is scored**, not only the first: the arm's history replaces the
+      history before the cut, the real messages since the cut follow, and each step is sampled once
+      against the real reply (exact, target, tool, kind). Claude Code renders an arm's session against
+      a local capture server, for free; for the full prefix the render equals the real request.
+- Held-out validation, 24 points at ~200k, Opus 5.5: exact 64% full, 56% twin (-8.4, -14.7 to -2.2),
+  33% last 20 messages only, 28% no history. Retest r = 0.80. A 5-point paired difference needs ~68
+  points at two samples per arm (first action: ~200). About $1.2-1.5 per arm per point.
 - [ ] Haiku against Sonnet as the summarizer, once that score exists.
+
+## v1.15 (2026-12): the switch in place by default
+
+The restart path (SIGTERM, resume, a PTY switch, `claude attach`, the gateway) stopped helpers,
+shells and crons in real sessions, and 73 of 182 resumed twins could not message a helper started
+before the switch. Claude Code's hooks modules let recompact answer `session.compact` with its twin
+inside the running process instead.
+
+- [x] **Default on where it works.** The plugin's module reports at session start
+      (`recompact hook inproc-start`): one record per claude process (`inproc/pids/<pid>.json`,
+      found from `CLAUDE_PID`) and one per session. A record whose process ended, or whose pid now
+      names another process (start time differs), counts for nothing. `RECOMPACT_INPROC=0` turns it
+      off; a Claude Code that does not load the module writes no record, and nothing changes.
+- [x] **One switch at a time.** For an in-place session the Stop hook requests no handoff, the
+      PreCompact hook blocks nothing and prints no gateway marker, the launcher neither intercepts a
+      typed `/recompact` nor acts on a request, and `recompact handoff` queues for the module.
+- [x] **Triggers.** A typed `/recompact` is dropped at `prompt.submit` (the engine refuses a
+      compaction from that hook) and compacted at the next idle. `/compact` and the engine's `auto`
+      are answered with the twin; within the last 15% of the window (the overflow) it builds from
+      the cache only (`--cache-only`), elsewhere it summarizes misses: masking a long turn's results
+      mid-turn made the model read them again until Claude Code stopped compacting as thrashing.
+      The mark is judged by the binary at each idle (`inproc-due`), with the
+      engine's auto-compaction off too; a long turn is asked to checkpoint unless the engine's own
+      threshold comes first, and the module sends the continue prompt after the compaction.
+- [x] **Prewarm cuts units as the hook does.** In-place twins keep a quarter of the conversation as
+      the verbatim tail; the prewarm now uses the same tail budget, or its summaries miss (measured:
+      15.7 s in the hook with two misses, 0.32 s aligned).
+- [x] **Wording.** Markers say the output existed in full, was read, and is out of view only to save
+      space; the in-place brief is a reminder row of its own, not text appended to the model's last
+      reply. Scratch check (neutral question, no tools): haiku disowned its correct answers 5 of 6
+      times before, 1 of 6 after; sonnet 3 of 3 before, 1 of 3 after.
+- [x] **Twins out of `/resume`.** In-place twins live in `twins/<project>/` with an index; recall
+      searches there, and the originals stay above the compact boundary in the live file (archived).
+- [x] **Status.** `/recompact status` and `recompact doctor` name the path a session takes and why.
+
+- [x] **Inside a turn, no thrashing.** Claude Code's `auto` inside a turn masked the turn's own
+      results; the model read them again and Claude Code stopped compacting as thrashing. Now the
+      twin keeps the turn's newest output readable (never less than the newest tool result) and
+      aims at 45% of the triggering size, accepting up to 60%; otherwise the module declines
+      (`{skip}`) until the turn ends. Live: 24 reads in one turn at a 200k auto window, 4 in-place
+      compactions (175-255 ms), no read repeated, no thrashing; at a 100k window (system prompt
+      35k, reads 21k) it declined and the turn finished.
+- [x] **The window's end.** With Claude Code's auto-compaction off, an overflow ends the turn in
+      "Prompt is too long" and nothing compacts; the module now compacts at the next idle
+      (cache-only) and sends the continue prompt. A result too large to fit goes back as a marker
+      that says it was never shown. The window Claude Code reports sets the mark (140k on a 200k
+      Sonnet or Opus plan, not the 500k a model name suggests).
+
+Open:
+- [ ] Haiku still disowns its own per-step notes at the end of a long turn after several
+      compactions ("the other 23 reads came back as elision markers"), though it re-read nothing.
+      Recall pages a big result (page 1 of 7); a recall that returns the lines a question needs
+      would let it check instead.
+- [ ] Push recall in place: the push index belongs to the twin, and the session's own hooks do not
+      read it.
+- [ ] Subagent compactions (`agentId`) still go to the engine.
+- [ ] The floor version: 2.1.335 is the oldest build seen switching; 2.1.300 loads the module but
+      lacks a call.
+- [ ] Hosts not run: the desktop app's Code tab, VS Code, background jobs.
+
+## v2.0 (2026-12): what shipped, measured
+
+v2 ships the v1.14 and v1.15 work above with the generation fixes, the working-state block and the
+recall ranking, after three independent reviews (install and switch safety, nothing lost, eval
+fairness) and a final audit. Forensics, research and reviews: `~/tools/recompact-forensics/2026-12-10/`
+on the owner's machine.
+
+- [x] **Append-only history.** A summary from an earlier generation is never rewritten; a forced
+      merge re-derives from raw and keeps the union of the carried lines. Three real chains, the same
+      715 strings: error lines still in view 83/19/24/33% at generations 1-4 before, 83/85/94/89%
+      after; all strings 77/52/46/45% before, 79/62/58/58% after. Duplicate summaries in a 48th
+      generation twin: 54, 27 and 79 copies before, none after.
+- [x] **Helpers stay reachable.** A twin's folder gets its source's helper transcripts and metadata;
+      before, 73 of 182 resumed twins hit a helper they could no longer message.
+- [x] **The working-state block** closes every twin, built from raw records: artifacts, live work as
+      data (helper ids, full commands, current schedules), decisions with the question they answered,
+      the human's last messages, open questions and promises, rules in force with their date and the
+      question they answered, and the rule lines of the session's documents of record. Rules on
+      held-out sessions: precision 88%, recall 65% (old brief 38%, 15%). The closing note says to
+      carry on, not to re-check: telling the model to re-check cost 17.5 points on the first step.
+- [x] **Recall** ranks by term rarity and proximity, marks a later revision of a hit, and searches by
+      file. On 102 real queries the first excerpt held every query word 29 times (21 before).
+- [x] **Nothing lost.** Originals and their helper transcripts are archived (gzipped once Claude Code
+      deletes them) and read through any generation, after an in-place switch and after a move to
+      another folder (review R2: five ways to lose a word, each fixed with a failing test first).
+
+Pre-registered primary measure (steps 0-2 after the cut, exact and same target, 64 human-cut
+held-out points at 150k-630k, Opus 5.5, two samples, paired, t 95%):
+
+| arm | vs full history | vs v1.13 | size of full |
+|---|---|---|---|
+| v2, switch in place | -3.5 (-8.8 to +1.7) | +2.1 (-3.6 to +7.8) | 70% |
+| v1.13 | -5.5 (-10.8 to -0.3) | | 75% |
+| v2, restart path | -8.4 (-14.4 to -2.4) | -2.9 (-7.0 to +1.3) | 76% |
+| identity twin (nothing removed) | -2.8 (-9.6 to +4.0) | +1.5 (-4.7 to +7.7) | 98% |
+
+The step score does not separate v2 from v1.13; v2 ships on what it fixes outside that score
+(the counts above) at the same or smaller size.
+
+Tried and dropped:
+- **Push at the point of action.** On 79 points the future named 5 exact values the twin had lost;
+  83% of lost values come back in tool results, not in what the agent types. A PreToolUse hook cost
+  ~34 ms on every call. Kept: the push on the human's prompt, and the index as recall's candidates.
+- **A bigger twin.** 200k against 120k kept more details and did not change what the model did next
+  (v1.13); the in-place twin at the resume twins' size scored no better than at its own.
+- **A test of the owner's corrections** found 4 points where the full history broke an earlier rule
+  in 976 candidate turns: corrections of that kind happen after compaction, so this test needs
+  twin-source points with a stitched full arm (~$3 a point).
+
+Open:
+- [ ] The step score's sensitivity is ~5 points; 2x the points or samples for a finer comparison.
+- [ ] Merge the eval's newest instrument changes (canary, one session id per point) with the
+      corrections mode.
+- [ ] Everything under v1.15 "Open".

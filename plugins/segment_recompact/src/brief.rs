@@ -14,7 +14,8 @@ use std::process::Command;
 use serde_json::{json, Value};
 
 use crate::{
-    content, human_queued_text, is_genuine_user, is_human_queued, rec_type, truncate, user_text,
+    attachment_type, content, human_queued_text, is_genuine_user, is_human_queued, rec_type,
+    truncate, user_text,
 };
 
 #[derive(Default)]
@@ -59,7 +60,7 @@ pub(crate) fn tool_result_texts(r: &Value) -> Vec<(String, String, bool)> {
     out
 }
 
-fn pr_number_after(cmd: &str, sub: &str) -> Option<String> {
+pub(crate) fn pr_number_after(cmd: &str, sub: &str) -> Option<String> {
     let i = cmd.find(sub)?;
     cmd[i + sub.len()..]
         .split_whitespace()
@@ -69,7 +70,7 @@ fn pr_number_after(cmd: &str, sub: &str) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-fn pr_urls(text: &str) -> Vec<String> {
+pub(crate) fn pr_urls(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(i) = rest.find("/pull/") {
@@ -86,7 +87,7 @@ fn pr_urls(text: &str) -> Vec<String> {
 }
 
 /// A `git commit` success line: "[branch abc1234] message".
-fn commit_lines(text: &str) -> Vec<(String, String)> {
+pub(crate) fn commit_lines(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let l = line.trim();
@@ -107,7 +108,7 @@ fn commit_lines(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn branch_created(cmd: &str) -> Option<String> {
+pub(crate) fn branch_created(cmd: &str) -> Option<String> {
     for flag in ["checkout -b ", "switch -c ", "checkout -B ", " -b "] {
         if let Some(i) = cmd.find(flag) {
             if flag == " -b " && !cmd.contains("worktree add") {
@@ -306,18 +307,9 @@ pub fn state_brief(records: &[Value]) -> Vec<String> {
             shown.join(" · ")
         ));
     }
-    let asks: Vec<String> = records
+    let asks: Vec<String> = person_turns(records)
         .iter()
-        .filter(|r| is_genuine_user(r) || is_human_queued(r))
-        .map(|r| {
-            if is_human_queued(r) {
-                human_queued_text(r)
-            } else {
-                user_text(r)
-            }
-        })
-        .filter(|t| !t.starts_with("<command-name>") && !t.starts_with("<local-command"))
-        .map(|t| human_words(&t).split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|t| !t.is_empty())
         .collect();
     if !asks.is_empty() {
@@ -367,7 +359,7 @@ pub fn session_path_root(records: &[Value]) -> Option<String> {
 
 /// Longest directory prefix shared by most of the paths (every path but at most one outlier),
 /// when it saves real space.
-fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn common_dir<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
     let paths: Vec<&str> = paths.filter(|p| p.starts_with('/')).collect();
     if paths.len() < 2 {
         return None;
@@ -743,13 +735,19 @@ pub fn session_start_context(input: &Value) -> Option<String> {
         }
     }
     if since.is_empty() {
-        lines.push(
-            "The final assistant message is the orientation note: read its \"State when compacted\" list before acting. \
-             Summaries and that list are a snapshot: re-check anything external (PRs, deploys, database rows, running jobs) \
-             before relying on it. For an exact detail a summary dropped, call the recall tool (query= to search, selector= for a marker) \
-             instead of re-running the work."
-                .to_string(),
-        );
+        // Telling every resumed session to re-check made it inspect instead of act: on real
+        // points the closing note cost 17.5 points of first-step agreement with the real session.
+        // Only time passing makes outside state stale, so the advice follows the idle time.
+        let stale = input
+            .get("seconds_since_last_response")
+            .and_then(|v| v.as_i64())
+            .or_else(|| assembled_at.map(|t| now_unix() - t))
+            .is_some_and(|s| s > 6 * 3600);
+        lines.push(if stale {
+            "The orientation note at the end of the transcript says where the work stood. Hours have passed since: before you rely on outside state the next step depends on (a PR, a deploy, a running job), look at it once. For an exact detail a summary dropped, call the recall tool (query= to search, selector= for a marker) instead of re-running the work.".to_string()
+        } else {
+            "The orientation note at the end of the transcript says where the work stood; carry on from there. For an exact detail a summary dropped, call the recall tool (query= to search, selector= for a marker) instead of re-running the work.".to_string()
+        });
         let last_pre = records[..pidx]
             .iter()
             .rev()
@@ -836,7 +834,6 @@ const CONSTRAINT_ANYWHERE: &[&str] = &[
     "going forward",
     "without asking",
     "without my",
-    "no need to",
     "not yet",
     "should never",
     "must not",
@@ -877,6 +874,155 @@ const FILLER: &[&str] = &[
     "oh ",
 ];
 
+/// Openings that make a sentence a question, with or without its question mark (people often
+/// drop it: "ok so whats our plan right now going forwards" rode 42 twins as a standing
+/// instruction). Checked before the instruction openings: "dont you think" is not "dont".
+const QUESTION_OPENINGS: &[&str] = &[
+    "what ",
+    "whats ",
+    "what's ",
+    "how ",
+    "hows ",
+    "how's ",
+    "why ",
+    "which ",
+    "who ",
+    "can you ",
+    "can we ",
+    "can i ",
+    "could you ",
+    "could we ",
+    "would you ",
+    "would it ",
+    "would that ",
+    "should we ",
+    "should i ",
+    "shall we ",
+    "is it ",
+    "is there ",
+    "is this ",
+    "is that ",
+    "are we ",
+    "are you ",
+    "are there ",
+    "do we ",
+    "do you ",
+    "does ",
+    "did ",
+    "will you ",
+    "will it ",
+    "will we ",
+    "have we ",
+    "have you ",
+    "dont you think",
+    "don't you think",
+    "isnt ",
+    "isn't ",
+    "any idea",
+];
+
+/// Question words inside a sentence. They outweigh a phrase found only in passing ("what is the
+/// game plan going forward" names the future, it does not bind it), never an imperative opening
+/// ("Never deploy what is not merged").
+const QUESTION_INSIDE: &[&str] = &[
+    "what is ",
+    "what's ",
+    "whats ",
+    "what are ",
+    "what do ",
+    "what does ",
+    "what should ",
+    "what would ",
+    "what will ",
+    "what if ",
+    "how do ",
+    "how does ",
+    "how should ",
+    "how would ",
+    "how will ",
+    "how can ",
+    "why do ",
+    "why does ",
+    "why is ",
+    "should we ",
+    "can we ",
+    "can you ",
+    "could we ",
+    "could you ",
+    "do you think",
+    "is there ",
+    "are there ",
+];
+
+/// A go-ahead for the work at hand ("yeah do this both asap no need to wait", 48 twins) answers
+/// one proposal; it binds nothing later unless it also says so in durable words.
+const GO_AHEAD_OPENINGS: &[&str] = &[
+    "do this",
+    "do it",
+    "do that",
+    "do both",
+    "do all",
+    "do them",
+    "go ahead",
+    "go for it",
+    "proceed",
+    "sounds good",
+    "lets do",
+    "let's do",
+    "ship it",
+    "merge it",
+    "send it",
+    "approved",
+    "i approve",
+    "start the",
+    "start it",
+    "start them",
+];
+
+const DURABLE: &[&str] = &[
+    "always",
+    "never",
+    "from now on",
+    "going forward",
+    "every time",
+    "each time",
+    "in future",
+    "in the future",
+    "anymore",
+    "any more",
+    "don't",
+    "dont ",
+    "do not",
+    "must",
+    "without asking",
+    "ask me",
+];
+
+/// Openings of a sentence that reports or explains rather than asks for anything: a reason
+/// ("this is because we dont currently have a way to change from now on only") or a status
+/// ("you should have full disk access now").
+const NOT_A_RULE_OPENINGS: &[&str] = &[
+    "this is because",
+    "that is because",
+    "thats because",
+    "that's because",
+    "its because",
+    "it's because",
+    "because ",
+    "you should have ",
+    "you should now ",
+    "you should see ",
+];
+
+fn has_phrase(text: &str, phrase: &str) -> bool {
+    text.match_indices(phrase).any(|(i, _)| {
+        text[..i]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_alphanumeric() && c != '\'')
+    })
+}
+
 fn is_instruction(sentence: &str) -> bool {
     let mut lower = sentence.trim().to_lowercase();
     loop {
@@ -890,12 +1036,26 @@ fn is_instruction(sentence: &str) -> bool {
             break;
         }
     }
-    CONSTRAINT_OPENINGS.iter().any(|o| lower.starts_with(o))
-        || CONSTRAINT_ANYWHERE.iter().any(|c| lower.contains(c))
+    let lower = lower.as_str();
+    if QUESTION_OPENINGS.iter().any(|o| lower.starts_with(o))
+        || NOT_A_RULE_OPENINGS.iter().any(|o| lower.starts_with(o))
+    {
+        return false;
+    }
+    if GO_AHEAD_OPENINGS.iter().any(|o| lower.starts_with(o))
+        && !DURABLE.iter().any(|d| has_phrase(lower, d))
+    {
+        return false;
+    }
+    if CONSTRAINT_OPENINGS.iter().any(|o| lower.starts_with(o)) {
+        return true;
+    }
+    CONSTRAINT_ANYWHERE.iter().any(|c| lower.contains(c))
+        && !QUESTION_INSIDE.iter().any(|q| has_phrase(lower, q))
 }
 
 /// Sentences with the character that ended them, so questions can be told from instructions.
-fn sentences(text: &str) -> Vec<(String, char)> {
+pub(crate) fn sentences(text: &str) -> Vec<(String, char)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let chars: Vec<char> = text.chars().collect();
@@ -967,6 +1127,33 @@ pub fn human_words(text: &str) -> String {
     text
 }
 
+/// What the person typed, turn by turn, oldest first, without what the harness wraps around it
+/// (`human_words`). The brief quotes only these. A user turn is kept verbatim in the twin whoever
+/// wrote it, but some are not the person: the prompts recompact itself types into claude after a
+/// compaction (`is_recompact_prompt`), a slash command's own output, and Claude Code's
+/// interruption notes. In one 48-generation chain all three "most recent asks" were recompact's.
+pub fn person_turns(records: &[Value]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|r| {
+            if is_human_queued(r) {
+                Some(human_queued_text(r))
+            } else if is_genuine_user(r) {
+                Some(user_text(r))
+            } else {
+                None
+            }
+        })
+        .filter(|raw| {
+            !raw.starts_with("<command-name>")
+                && !raw.starts_with("<local-command")
+                && !raw.starts_with("[Request interrupted")
+                && !crate::is_recompact_prompt(raw)
+        })
+        .map(|raw| human_words(&raw))
+        .collect()
+}
+
 /// The user's own words that bind future work, verbatim and in order. Constraint retention is the
 /// best-measured failure of compaction (one round of summarization took violations from 0% to
 /// 30%, four rounds to 78%; pinning the constraints restored 0%). Human turns already survive here
@@ -974,21 +1161,8 @@ pub fn human_words(text: &str) -> String {
 /// end, where attention is strongest, without paraphrasing a word of them.
 pub fn constraint_lane(records: &[Value]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    for r in records {
-        let raw = if is_human_queued(r) {
-            human_queued_text(r)
-        } else if is_genuine_user(r) {
-            user_text(r)
-        } else {
-            continue;
-        };
-        if raw.starts_with("<command-name>")
-            || raw.starts_with("<local-command")
-            || raw.starts_with("[Request interrupted")
-        {
-            continue;
-        }
-        let text: String = human_words(&raw).chars().take(6000).collect();
+    for words in person_turns(records) {
+        let text: String = words.chars().take(6000).collect();
         for (sentence, end) in sentences(&text) {
             if end == '?' || !(12..=400).contains(&sentence.len()) || !is_instruction(&sentence) {
                 continue;
@@ -1126,28 +1300,108 @@ pub(crate) fn commands_run(cmd: &str) -> Vec<String> {
     out
 }
 
+/// Words that may stand before a test runner and still run it: `uv run pytest`,
+/// `python -m pytest`, `yarn vitest`, `if cargo test`. Any other word makes the runner an
+/// argument (`pgrep -f vitest`, `grep jest`), not a run.
+const LAUNCHER_WORDS: &[&str] = &[
+    "uv", "run", "python", "python3", "-m", "yarn", "if", "then", "do", "!", "nice", "nohup",
+    "xargs", "poetry", "pipenv", "bundle", "exec", "caffeinate", "-i", "npx", "bunx", "env",
+    "time", "sudo",
+];
+
 fn is_check_command(cmd: &str) -> bool {
-    commands_run(cmd).iter().any(|c| {
-        // A runner may sit behind a launcher word or two: `uv run pytest`, `python -m pytest`,
-        // `yarn vitest`, `if cargo test`.
-        let words: Vec<&str> = c.split(' ').collect();
-        (0..words.len().min(3)).any(|start| {
-            let rest = words[start..].join(" ");
-            CHECK_PATTERNS.iter().any(|p| {
-                rest.starts_with(p)
-                    || p
-                        .strip_prefix("npx ")
-                        .map_or(false, |bare| rest.starts_with(bare))
-            })
+    !check_runs(cmd).is_empty()
+}
+
+/// The parts of a shell line that run a check, each as `commands_run` gives it.
+fn check_runs(cmd: &str) -> Vec<String> {
+    commands_run(cmd).into_iter().filter(|c| runs_check(c)).collect()
+}
+
+/// How the brief names a check: the whole command when it is short, else the parts that ran a
+/// check. An edit script followed by a test run otherwise shows only its edit (`python3 - <<'PY'
+/// import pathlib…`), and the reader cannot tell what was checked.
+fn check_label(cmd: &str) -> String {
+    let whole = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    if whole.chars().count() <= 110 {
+        return whole;
+    }
+    let runs: Vec<String> = check_runs(cmd)
+        .iter()
+        .map(|c| {
+            let mut w: Vec<&str> = c.split(' ').collect();
+            while w.last().is_some_and(|l| l.ends_with('>') || l.ends_with('<')) {
+                w.pop();
+            }
+            while w.len() > 1 && matches!(w[0], "do" | "then" | "else" | "if" | "!") {
+                w.remove(0);
+            }
+            w.join(" ")
+        })
+        .collect();
+    if runs.is_empty() {
+        return truncate(&whole, 110);
+    }
+    format!("{} (in a longer command)", truncate(&runs.join(" && "), 110))
+}
+
+fn runs_check(c: &str) -> bool {
+    let words: Vec<&str> = c.split(' ').collect();
+    (0..words.len().min(3)).any(|start| {
+        if !words[..start].iter().all(|w| LAUNCHER_WORDS.contains(w)) {
+            return false;
+        }
+        // `node_modules/.bin/tsc` runs `tsc`.
+        let runner = words[start].rsplit('/').next().unwrap_or(words[start]);
+        let rest = std::iter::once(runner)
+            .chain(words[start + 1..].iter().copied())
+            .collect::<Vec<_>>()
+            .join(" ");
+        CHECK_PATTERNS.iter().any(|p| {
+            rest.starts_with(p)
+                || p
+                    .strip_prefix("npx ")
+                    .map_or(false, |bare| rest.starts_with(bare))
         })
     })
 }
 
+/// Lines Claude Code appends to a shell result about the shell itself, not about the command.
+const SHELL_NOISE: &[&str] = &[
+    "Shell cwd was reset to ",
+    "Session cwd remains ",
+    "[This command modified ",
+];
+
+/// What Claude Code returns for a command started with `run_in_background`, and for one that
+/// outran its timeout and went on in the background. Neither is a result.
+const BACKGROUND_STARTED: &[&str] = &[
+    "Command running in background with ID:",
+    "was moved to the background (ID:",
+];
+
+/// A check started in the background, waiting for its task notification.
+struct BackgroundCheck {
+    cmd: String,
+    tool_use_id: String,
+    task_id: String,
+}
+
+fn tag_value<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let i = text.find(&open)? + open.len();
+    let j = text[i..].find(&format!("</{tag}>"))?;
+    Some(text[i..i + j].trim())
+}
+
 /// The most recent validation command and how it ended — the one line a successor needs to know
-/// whether the tree was green, and the one that handoff notes most often dropped.
+/// whether the tree was green, and the one that handoff notes most often dropped. A check started
+/// in the background has no result yet when its call returns: it reads as started until its task
+/// notification says how it ended, never as a pass.
 pub fn last_check(records: &[Value]) -> Option<String> {
-    let mut pending: HashMap<String, String> = HashMap::new();
+    let mut pending: HashMap<String, (String, bool)> = HashMap::new();
     let mut last: Option<String> = None;
+    let mut running: Option<BackgroundCheck> = None;
     for r in records {
         if rec_type(r) == "assistant" {
             if let Some(blocks) = content(r).and_then(|c| c.as_array()) {
@@ -1165,20 +1419,81 @@ pub fn last_check(records: &[Value]) -> Option<String> {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            pending.insert(id, cmd.to_string());
+                            let bg = b
+                                .pointer("/input/run_in_background")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            pending.insert(id, (cmd.to_string(), bg));
                         }
                     }
                 }
             }
         }
+        if let Some(bg) = &running {
+            let text = if attachment_type(r) == Some("queued_command") {
+                human_queued_text(r)
+            } else if rec_type(r) == "user" {
+                user_text(r)
+            } else {
+                String::new()
+            };
+            if let Some(note) = text
+                .split("<task-notification>")
+                .skip(1)
+                .find(|n| {
+                    tag_value(n, "tool-use-id") == Some(bg.tool_use_id.as_str())
+                        || (!bg.task_id.is_empty() && tag_value(n, "task-id") == Some(bg.task_id.as_str()))
+                })
+            {
+                let status = tag_value(note, "status").unwrap_or("");
+                let summary = tag_value(note, "summary").unwrap_or("");
+                let state = match status {
+                    "completed" => "exit 0 (ran in the background)".to_string(),
+                    "failed" => "FAILED (ran in the background)".to_string(),
+                    other => format!("ran in the background, ended `{other}`"),
+                };
+                last = Some(format!(
+                    "`{}` → {state}{}",
+                    check_label(&bg.cmd),
+                    if summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; notice: \"{}\"", truncate(summary, 140))
+                    }
+                ));
+                running = None;
+            }
+        }
         for (id, text, err) in tool_result_texts(r) {
-            if let Some(cmd) = pending.remove(&id) {
+            if let Some((cmd, bg)) = pending.remove(&id) {
+                let started = BACKGROUND_STARTED
+                    .iter()
+                    .find_map(|m| text.find(m).filter(|i| *i < 200).map(|i| i + m.len()));
+                if !err && (bg || started.is_some()) {
+                    let task_id: String = started
+                        .map(|i| {
+                            text[i..]
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    last = Some(format!(
+                        "`{}` → started in the background{}; its result was not seen before compaction (not a pass)",
+                        check_label(&cmd),
+                        if task_id.is_empty() { String::new() } else { format!(" (task {task_id})") }
+                    ));
+                    running = Some(BackgroundCheck { cmd, tool_use_id: id, task_id });
+                    continue;
+                }
+                running = None;
                 let clean = strip_ansi(&text);
                 let tail_lines: Vec<&str> = clean
                     .lines()
                     .rev()
                     .map(str::trim)
-                    .filter(|l| !l.is_empty())
+                    .filter(|l| !l.is_empty() && !SHELL_NOISE.iter().any(|n| l.starts_with(n)))
                     .take(15)
                     .collect();
                 let tail = tail_lines
@@ -1192,6 +1507,7 @@ pub fn last_check(records: &[Value]) -> Option<String> {
                         || lo.contains(" failed")
                         || lo.starts_with("error")
                         || lo.contains("error:")
+                        || lo.contains(": error ts")
                         || l.contains('✗')
                         || l.contains('×')
                         || lo.contains("panicked")
@@ -1203,10 +1519,9 @@ pub fn last_check(records: &[Value]) -> Option<String> {
                 } else {
                     "exit 0"
                 };
-                let one_line = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
                 last = Some(format!(
                     "`{}` → {status}{}",
-                    truncate(&one_line, 110),
+                    check_label(&cmd),
                     if tail.is_empty() {
                         String::new()
                     } else {
@@ -1250,6 +1565,53 @@ pub struct PreambleInput<'a> {
     pub brief: Vec<String>,
     pub constraints: Vec<String>,
     pub last_check: Option<String>,
+    /// The working-state block (state.rs), rendered last: the text nearest the next action.
+    pub state: Option<String>,
+}
+
+/// The brief's markers rule. A model once read an elided result as "the tool returned only a
+/// notice" and took back correct answers, so the rule says plainly that the output existed in
+/// full and was read.
+const MARKERS_RULE: &str = "- A marker like \"[recompact: elided from view …; rehydrate <id>]\" stands where a tool result (or an old screenshot) was. The tool returned that output in full and it was read when it came back; it was removed from view only to save space. A marker is not what the tool returned: do not take back a finding or redo a step because of one. User turns are verbatim.\n";
+
+/// The brief's first sentence for a twin that a session is resumed into.
+fn head_resumed(when: &str, generation: u64, from: &str) -> String {
+    format!("This transcript was compacted by segment_recompact on {when} (generation {generation}{from}). You may be a fresh session resumed into it.")
+}
+
+/// The brief's first sentence for a twin installed in the running process (`session.compact`):
+/// the session keeps its id and everything it started.
+pub fn head_in_place(when: &str, generation: u64) -> String {
+    format!(
+        "This transcript was compacted by segment_recompact in place on {when} (generation {generation}): this is the same session, still running in the same Claude Code process. Background commands, monitors, subagents and scheduled prompts started before it are still running, and their notices still arrive here."
+    )
+}
+
+fn session_line_resumed(session: &str) -> String {
+    format!("\nThis session: {session}. If it grows large again: `recompact continue {session} --summarize-with haiku`.")
+}
+
+fn session_line_in_place(session: &str) -> String {
+    format!("\nThis session: {session}. If it grows large again, /recompact compacts it in place again.")
+}
+
+/// Turn the brief `preamble_text` wrote for a resumed twin into the brief of an in-place
+/// compaction of `session`, at `generation`.
+pub fn in_place_preamble(text: &str, session: &str, generation: u64) -> String {
+    let when = text
+        .strip_prefix("This transcript was compacted by segment_recompact on ")
+        .and_then(|t| t.split(" (generation ").next())
+        .unwrap_or("")
+        .to_string();
+    let mut out = match text.find("\n\n") {
+        Some(i) => format!("{}{}", head_in_place(&when, generation), &text[i..]),
+        None => text.to_string(),
+    };
+    if let Some(i) = out.find("\nThis session: ") {
+        let end = out[i + 1..].find('\n').map(|j| i + 1 + j).unwrap_or(out.len());
+        out.replace_range(i..end, &session_line_in_place(session));
+    }
+    out
 }
 
 /// The orientation note that closes every twin. Reading rules first (they never change), then
@@ -1268,18 +1630,18 @@ pub fn preamble_text(p: &PreambleInput) -> String {
         .map(|r| format!(" (relative paths are under `{r}`)"))
         .unwrap_or_default();
     let mut s = format!(
-        "This transcript was compacted by segment_recompact on {when} (generation {generation}{from}). You may be a fresh session resumed into it.\n\n\
+        "{}\n\n\
          How to read it:\n\
          - Past-tense assistant recaps are SUMMARIES of real turns; each ends \"[recompact summary <key> · recall <id>]\". \
          Lines beginning \"⟨carried⟩\" beneath a summary were copied mechanically from the original: files it changed, its errors verbatim, and identifiers later turns rely on{rooted}.\n\
-         - Markers like \"[recompact: elided …; rehydrate <id>]\" stand for removed payloads (bulky tool output, old screenshots). User turns are verbatim.\n\
+         {MARKERS_RULE}\
          - Nothing is lost. The `recall` tool reads originals back: recall(query=\"words\") searches everything compaction removed; \
-         recall(selector=\"<id>\") returns one item verbatim. Use it before re-running a search or guessing at a detail. \
-         Without the tool, in a shell: `recompact recall --query \"words\"` or `recompact recall <id>`.\n"
+         recall(selector=\"<id>\") returns one item verbatim. When the next step needs an exact detail that is no longer shown, recall it rather than re-run the work. \
+         Without the tool, in a shell: `recompact recall --query \"words\"` or `recompact recall <id>`.\n\
+         - Compaction changed nothing outside this transcript. Carry on from where the work stood: take the next step the work calls for, not a check of what is already known.\n",
+        head_resumed(&when, generation, &from)
     );
-    s.push_str(
-        "\nState when compacted (a snapshot; re-check anything external, such as PRs, deploys, database rows, or running jobs, before relying on it):\n",
-    );
+    s.push_str("\nState when compacted:\n");
     if let Some(snap) = p.snapshot {
         s.push_str(&format!(
             "- Working directory: {}\n",
@@ -1300,9 +1662,10 @@ pub fn preamble_text(p: &PreambleInput) -> String {
             s.push_str(&format!("- {c}\n"));
         }
     }
-    s.push_str(&format!(
-        "\nThis session: {}. If it grows large again: `recompact continue {} --summarize-with haiku`.",
-        p.new_session, p.new_session
-    ));
+    s.push_str(&session_line_resumed(p.new_session));
+    if let Some(block) = &p.state {
+        s.push_str("\n\n");
+        s.push_str(block);
+    }
     s
 }
